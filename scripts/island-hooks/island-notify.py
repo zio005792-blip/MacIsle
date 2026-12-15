@@ -4,6 +4,7 @@
 Usage:
   island-notify.py claude            (Claude Code hook: JSON on stdin)
   island-notify.py codex <json>      (Codex `notify`: JSON as last argument)
+  island-notify.py agy               (Antigravity CLI hook: JSON on stdin, prints {})
   island-notify.py shell <event> <title> [status] [duration]
 """
 import json, os, subprocess, sys, urllib.parse
@@ -109,17 +110,71 @@ def codex(args):
         return
     cwd = data.get("cwd") or os.getcwd()
     title = os.path.basename(cwd.rstrip("/")) or "Codex"
-    send(tool="codex", event="done", id=title, title=title, detail=short(data.get("last-assistant-message", ""), 30),
-         thread=data.get("thread-id", ""))
+    thread = data.get("thread-id", "")
+    # One session per terminal tab (same id the zsh hook uses); the desktop app keys by thread.
+    tty = find_tty()
+    sid = f"tty{tty}" if tty else (thread or title)
+    send(tool="codex", event="done", id=sid, title=title, detail=short(data.get("last-assistant-message", ""), 30),
+         thread=thread)
+
+def agy():
+    """Antigravity CLI hooks (~/.gemini/config/hooks.json). Never blocks the agent loop:
+    answers {} immediately and reports to the island from a detached child."""
+    raw = sys.stdin.read()
+    sys.stdout.write("{}\n")
+    sys.stdout.flush()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return
+    # Subagents run with no user input of their own; they belong to the parent thread.
+    if not (data.get("lastUserInput") or "").strip():
+        return
+    event = data.get("hookEventName", "")
+    sid = data.get("conversationId", "")
+    if not sid:
+        return
+    cwd = data.get("cwd") or (data.get("workspacePaths") or [""])[0] or os.getcwd()
+    title = os.path.basename(cwd.rstrip("/")) or "Antigravity"
+    detail = short(data.get("lastUserInput", ""), 30)
+    if event in ("SessionStart",):
+        return
+    if event in ("PreInvocation", "PostToolUse", "PreToolUse"):
+        if not changed(sid, "start"):
+            return
+        params = dict(tool="agy", event="start", id=sid, title=title, detail=detail)
+    elif event == "Stop":
+        reason = data.get("terminationReason", "")
+        if data.get("fullyIdle") is False and reason != "USER_CANCELED":
+            return   # background tasks / subagents still running: the thread is still working
+        changed(sid, "done")
+        if reason == "USER_CANCELED":
+            params = dict(tool="agy", event="end", id=sid, title=title)
+        elif reason == "ERROR" or data.get("error"):
+            params = dict(tool="agy", event="error", id=sid, title=title, detail=short(data.get("error", ""), 30) or detail)
+        else:
+            params = dict(tool="agy", event="done", id=sid, title=title, detail=detail)
+    else:
+        return
+    params["tty"] = find_tty()   # before forking: the child loses its parent chain
+    try:
+        if os.fork() != 0:
+            return
+        os.setsid()
+    except Exception:
+        pass
+    send(**params)
+    os._exit(0)
 
 def shell(args):
     event, title = (args + ["done", "命令"])[:2]
     status = args[2] if len(args) > 2 else "0"
     duration = args[3] if len(args) > 3 else ""
     if title == "codex":
-        # Same id as Codex's own turn-complete notification (project folder name).
+        # One session per terminal tab, so two Codex windows in the same folder stay separate.
         project = os.path.basename(os.getcwd().rstrip("/")) or "Codex"
-        send(tool="codex", event=event, id=project, title=project)
+        tty = find_tty()
+        send(tool="codex", event=event, id=f"tty{tty}" if tty else project, title=project)
         return
     send(tool="shell", event=event, id=f"shell.{title}", title=title, status=status, duration=duration)
 
@@ -130,5 +185,7 @@ if __name__ == "__main__":
         claude()
     elif kind == "codex":
         codex(rest)
+    elif kind == "agy":
+        agy()
     elif kind == "shell":
         shell(rest)

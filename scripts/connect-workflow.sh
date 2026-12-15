@@ -12,10 +12,12 @@ CODEX_CONFIG="$HOME/.codex/config.toml"
 ZSHRC="$HOME/.zshrc"
 
 if [[ "${1:-}" == "--undo" ]]; then
-  for f in "$CLAUDE_SETTINGS" "$CODEX_CONFIG" "$ZSHRC"; do
+  for f in "$CLAUDE_SETTINGS" "$CODEX_CONFIG" "$ZSHRC" "$HOME/.gemini/config/hooks.json"; do
     latest=$(ls -tr "$f".island-backup-* 2>/dev/null | head -1 || true)   # oldest = your original
     if [[ -n "$latest" ]]; then cp "$latest" "$f"; echo "restored $f"; fi
   done
+  defaults delete com.apple.screencapture show-thumbnail 2>/dev/null || true
+  killall SystemUIServer 2>/dev/null || true
   exit 0
 fi
 
@@ -78,7 +80,27 @@ print("Codex notify chained")
 PY
 fi
 
-# 3) zsh long-command + codex tracking
+# 3) Antigravity CLI (agy) hooks: global ~/.gemini/config/hooks.json, one named hook "macisle"
+AGY_HOOKS="$HOME/.gemini/config/hooks.json"
+if [[ -d "$HOME/.gemini" ]]; then
+  mkdir -p "$(dirname "$AGY_HOOKS")"
+  [[ -f "$AGY_HOOKS" ]] && cp "$AGY_HOOKS" "$AGY_HOOKS.island-backup-$STAMP"
+  /usr/bin/python3 - "$AGY_HOOKS" "$DEST/island-notify.py" <<'PY'
+import json, os, sys
+path, script = sys.argv[1], sys.argv[2]
+data = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
+h = {"type": "command", "command": f"/usr/bin/python3 '{script}' agy", "timeout": 5}
+data["macisle"] = {
+    "PreInvocation": [h],
+    "PostToolUse": [{"matcher": "*", "hooks": [h]}],
+    "Stop": [h],
+}
+json.dump(data, open(path, "w"), indent=2, ensure_ascii=False)
+print("Antigravity CLI hooks added (new agy sessions pick them up)")
+PY
+fi
+
+# 4) zsh long-command + codex tracking
 touch "$ZSHRC"
 if grep -q "boring-island/island.zsh" "$ZSHRC"; then
   cp "$ZSHRC" "$ZSHRC.island-backup-$STAMP"
@@ -89,4 +111,9 @@ elif ! grep -q "macisle/island.zsh" "$ZSHRC"; then
   printf '\n# MacIsle\n[[ -f ~/.macisle/island.zsh ]] && source ~/.macisle/island.zsh\n' >> "$ZSHRC"
   echo "zsh hook added (new terminal windows pick it up)"
 fi
+# 5) Turn off macOS floating screenshot thumbnail so screenshots save immediately into the island
+defaults write com.apple.screencapture show-thumbnail -bool false
+killall SystemUIServer 2>/dev/null || true
+echo "macOS floating screenshot thumbnail disabled (screenshots land directly in MacIsle)"
+
 echo "done – run with --undo to restore the backups"

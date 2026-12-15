@@ -10,7 +10,7 @@ import Defaults
 import SwiftUI
 
 enum IslandTab: String, CaseIterable, Identifiable {
-    case media, agents, home, timer, calendar, dossier, screens, system, clipboard, shelf
+    case media, agents, shots, system, clipboard, shelf
 
     var id: String { rawValue }
 
@@ -24,22 +24,19 @@ enum IslandTab: String, CaseIterable, Identifiable {
             switch tab {
             case .media: return musicActive
             case .agents: return !AgentCenter.shared.sessions.isEmpty
+            case .shots: return ScreenshotShelf.shared.isEnabled
             case .shelf: return Defaults[.boringShelf]
             default: return true
             }
         }
-        return list.isEmpty ? [.home] : list
+        return list.isEmpty ? [.shots] : list
     }
 
     var symbol: String {
         switch self {
-        case .home: return "square.grid.2x2.fill"
         case .agents: return "sparkle"
-        case .dossier: return "doc.text.viewfinder"
-        case .screens: return "iphone.gen3"
+        case .shots: return "camera.viewfinder"
         case .media: return "music.note"
-        case .calendar: return "calendar"
-        case .timer: return "timer"
         case .system: return "gauge.with.dots.needle.67percent"
         case .clipboard: return "doc.on.clipboard.fill"
         case .shelf: return "tray.full.fill"
@@ -48,13 +45,9 @@ enum IslandTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .home: return tr("概览", "Overview")
         case .agents: return tr("AI 任务", "AI Tasks")
-        case .dossier: return tr("资料整理", "Client Dossier")
-        case .screens: return tr("商店截图", "Store Screenshots")
+        case .shots: return tr("截图板", "Screenshots")
         case .media: return tr("音乐", "Music")
-        case .calendar: return tr("日程", "Calendar")
-        case .timer: return tr("计时", "Timer")
         case .system: return tr("系统", "System")
         case .clipboard: return tr("剪贴板", "Clipboard")
         case .shelf: return tr("文件", "Files")
@@ -66,7 +59,7 @@ enum IslandTab: String, CaseIterable, Identifiable {
 final class IslandUIState: ObservableObject {
     static let shared = IslandUIState()
 
-    @Published var tab: IslandTab = .home
+    @Published var tab: IslandTab = .shots
     @Published private(set) var alert: IslandAlert?
     @Published private(set) var copiedPreview: String = ""
     /// "猜你想用" reason chip shown briefly when the island opens on a predicted card.
@@ -126,10 +119,4 @@ final class IslandUIState: ObservableObject {
         alert = nil
     }
 
-    /// Picks a sensible page when the island opens.
-    func tabForOpening(musicActive: Bool, timerActive: Bool) -> IslandTab {
-        if timerActive { return .timer }
-        if musicActive { return .media }
-        return .home
-    }
 }

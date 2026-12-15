@@ -16,13 +16,12 @@ struct IslandCompactContent: View {
     var namespace: Namespace.ID
 
     @ObservedObject private var music = MusicManager.shared
-    @ObservedObject private var timer = IslandTimer.shared
     @ObservedObject private var awake = KeepAwakeManager.shared
     @ObservedObject private var battery = BatteryStatusViewModel.shared
     @ObservedObject private var coordinator = BoringViewCoordinator.shared
     @ObservedObject private var ui = IslandUIState.shared
     @ObservedObject private var agents = AgentCenter.shared
-    @ObservedObject private var dossier = DossierCenter.shared
+    @ObservedObject private var shots = ScreenshotShelf.shared
 
     private var tint: Color { Color.islandTint(music.avgColor) }
 
@@ -46,25 +45,6 @@ struct IslandCompactContent: View {
         let side = metrics.sideWidth(for: activity)
         let h = metrics.compactHeight
         switch activity {
-        case .dossier:
-            IslandCompactLayout(size: size, sideWidth: side) {
-                ZStack {
-                    IslandRing(progress: max(0.03, dossier.progress), tint: .accentColor, lineWidth: 2)
-                        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: dossier.progress)
-                    Image(systemName: "text.viewfinder")
-                        .font(.system(size: h * 0.3, weight: .bold))
-                        .foregroundStyle(Color.accentColor)
-                }
-                .frame(width: h - 7, height: h - 7)
-            } trailing: {
-                if case .scanning(let done, let total, _) = dossier.phase {
-                    Text("\(done)/\(max(total, 1))")
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.accentColor)
-                        .contentTransition(.numericText())
-                }
-            }
         case .agent:
             if let session = agents.primary {
                 IslandCompactLayout(size: size, sideWidth: side) {
@@ -105,29 +85,6 @@ struct IslandCompactContent: View {
             } trailing: {
                 IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2, spacing: 1.8)
                     .frame(width: 16, height: h * 0.5)
-            }
-        case .timer:
-            IslandCompactLayout(size: size, sideWidth: side) {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !timer.isRunning)) { ctx in
-                    ZStack {
-                        IslandRing(progress: 1 - timer.progress(at: ctx.date), tint: timer.kind.tint, lineWidth: 2)
-                        if !timer.isRunning {
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: 6, weight: .bold))
-                                .foregroundStyle(timer.kind.tint)
-                        }
-                    }
-                    .frame(width: h - 7, height: h - 7)
-                }
-            } trailing: {
-                TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
-                    Text(timer.remaining(at: ctx.date).islandClock)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(timer.kind.tint)
-                        .contentTransition(.numericText(countsDown: true))
-                        .animation(.snappy, value: Int(timer.remaining(at: ctx.date)))
-                }
             }
         case .keepAwake:
             IslandCompactLayout(size: size, sideWidth: side) {
@@ -245,29 +202,6 @@ struct IslandCompactContent: View {
             }
             .padding(.horizontal, 12)
             .frame(width: size.width, height: size.height)
-        case .timerDone:
-            let kind = timer.lastFinishedKind
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle().fill(kind.tint.opacity(0.22))
-                    Image(systemName: kind == .focus ? "checkmark" : (kind == .rest ? "figure.walk" : "bell.fill"))
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(kind.tint)
-                        .symbolEffect(.bounce, options: .repeat(2))
-                }
-                .frame(width: size.height - 22, height: size.height - 22)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(kind == .focus ? tr("专注完成", "Focus done") : (kind == .rest ? tr("休息结束", "Break over") : tr("计时结束", "Timer done")))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text(timerDoneSubtitle(kind))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .frame(width: size.width, height: size.height)
         case .agent:
             if let session = agents.spotlight {
                 HStack(spacing: 10) {
@@ -292,22 +226,22 @@ struct IslandCompactContent: View {
                 .padding(.horizontal, 12)
                 .frame(width: size.width, height: size.height)
             }
-        case .dossier:
-            let pending = dossier.pendingConfirmations.count
+        case .screenshot:
             HStack(spacing: 10) {
-                ZStack {
-                    Circle().fill((pending > 0 ? Color.orange : Color.green).opacity(0.22))
-                    Image(systemName: pending > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(pending > 0 ? Color.orange : Color.green)
-                        .symbolEffect(.bounce, value: pending)
+                if let item = shots.items.first {
+                    Image(nsImage: item.thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: (size.height - 22) * 1.5, height: size.height - 22)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+                        .onDrag { item.dragProvider() } preview: { item.dragPreview }
                 }
-                .frame(width: size.height - 24, height: size.height - 24)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(tr("资料识别完成", "Dossier ready"))
+                    Text(tr("截图已收进岛里", "Screenshot saved to the island"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text(pending > 0 ? tr("\(dossier.documents.count) 份 · \(pending) 项信息不一致，点开确认", "\(dossier.documents.count) files · \(pending) mismatches, tap to review") : tr("\(dossier.documents.count) 份 · 关键信息一致，可生成文档", "\(dossier.documents.count) files · key facts match, ready to export"))
+                    Text(tr("拖走缩略图，或点开截图板", "Drag the thumbnail, or open the shelf"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.55))
                 }
@@ -345,14 +279,6 @@ struct IslandCompactContent: View {
         }
     }
 
-    private func timerDoneSubtitle(_ kind: IslandTimer.Kind) -> String {
-        switch kind {
-        case .focus: return timer.autoContinue ? tr("开始休息 \(timer.restMinutes) 分钟", "Starting a \(timer.restMinutes)-minute break") : tr("今天已完成 \(timer.focusCount) 个番茄", "\(timer.focusCount) pomodoros today")
-        case .rest: return timer.autoContinue ? tr("开始新一轮专注", "Starting a new focus round") : tr("准备好了就继续吧", "Continue when you're ready")
-        case .countdown: return tr("时间到", "Time's up")
-        }
-    }
-
     private var batteryGlyph: some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -374,7 +300,6 @@ struct IslandBubbleContent: View {
     var diameter: CGFloat
 
     @ObservedObject private var music = MusicManager.shared
-    @ObservedObject private var timer = IslandTimer.shared
 
     var body: some View {
         Group {
@@ -383,20 +308,12 @@ struct IslandBubbleContent: View {
                 if let session = AgentCenter.shared.primary {
                     AgentGlyph(session: session, size: diameter - 6)
                 }
-            case .dossier:
-                IslandRing(progress: max(0.03, DossierCenter.shared.progress), tint: .accentColor, lineWidth: 2)
-                    .frame(width: diameter - 8, height: diameter - 8)
             case .music:
                 Image(nsImage: music.albumArt)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: diameter - 6, height: diameter - 6)
                     .clipShape(Circle())
-            case .timer:
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !timer.isRunning)) { ctx in
-                    IslandRing(progress: 1 - timer.progress(at: ctx.date), tint: timer.kind.tint, lineWidth: 2)
-                        .frame(width: diameter - 8, height: diameter - 8)
-                }
             case .keepAwake:
                 Image(systemName: "cup.and.saucer.fill")
                     .font(.system(size: 9.5, weight: .semibold))
@@ -418,18 +335,12 @@ struct AgentGlyph: View {
     var session: AgentSession
     var size: CGFloat
 
-    @State private var spin = false
-
     var body: some View {
         ZStack {
             switch session.state {
             case .working:
-                Circle().stroke(session.tool.tint.opacity(0.2), lineWidth: 1.6)
-                Circle()
-                    .trim(from: 0, to: 0.28)
-                    .stroke(session.tool.tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                    .rotationEffect(.degrees(spin ? 360 : 0))
-                    .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: spin)
+                Circle().fill(session.tool.tint.opacity(0.16))
+                Circle().stroke(session.tool.tint.opacity(0.65), lineWidth: 1.4)
             case .attention:
                 Circle().fill(Color.orange.opacity(0.25))
                     .islandBreathing()
@@ -444,7 +355,6 @@ struct AgentGlyph: View {
                 .contentTransition(.symbolEffect(.replace))
         }
         .frame(width: size, height: size)
-        .onAppear { spin = true }
     }
 
     private var glyph: String {

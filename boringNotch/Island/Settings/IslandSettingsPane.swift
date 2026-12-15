@@ -164,14 +164,14 @@ struct IslandSettingsPane: View {
                 Toggle(tr("文件暂存（拖文件到岛上）", "File shelf (drop files on the island)"), isOn: $shelf)
             }
 
+            IslandShotsSettingsSection()
+
             Section(tr("智能", "Smart")) {
                 Toggle(tr("猜你想用：展开时自动翻到最可能用的卡片", "Smart pick: open on the card you most likely need"), isOn: $settings.predict)
                 Toggle(tr("显示猜测原因", "Show why it was picked"), isOn: $settings.predictHint).disabled(!settings.predict)
                 Button(tr("清除已学习的使用习惯", "Forget Learned Habits")) { IslandPredictor.shared.resetHabits() }
                 Toggle(tr("记录剪贴板历史（仅存于内存）", "Keep clipboard history (in memory only)"), isOn: $clipboard.isEnabled)
             }
-
-            IslandSelfCheckSection()
 
             Section(tr("关于", "About")) {
                 LabeledContent(tr("版本", "Version"), value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—")

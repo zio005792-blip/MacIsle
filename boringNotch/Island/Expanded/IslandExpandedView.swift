@@ -69,7 +69,7 @@ struct IslandExpandedView: View {
         }
         .onDisappear(perform: removeSwipe)
         .onChange(of: tabs) { _, list in
-            if !list.contains(ui.tab) { select(list.first ?? .home) }
+            if !list.contains(ui.tab) { select(list.first ?? .shots) }
         }
     }
 
@@ -93,16 +93,7 @@ struct IslandExpandedView: View {
         switch tab {
         case .media: IslandMediaPage(namespace: namespace)
         case .agents: IslandAgentsPage()
-        case .dossier: IslandDossierPage()
-        case .screens: IslandScreensPage()
-        case .home: IslandHomePage(namespace: namespace)
-        case .calendar:
-            CalendarView()
-                .environmentObject(vm)
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 18)
-        case .timer: IslandTimerPage()
+        case .shots: IslandShotsPage()
         case .system: IslandSystemPage()
         case .clipboard: IslandClipboardPage()
         case .shelf:
@@ -221,7 +212,6 @@ struct IslandSlideModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .offset(x: x)
-            .blur(radius: blur)
             .opacity(opacity)
     }
 }

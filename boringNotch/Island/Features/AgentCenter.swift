@@ -2,12 +2,12 @@
 //  AgentCenter.swift
 //  MacIsle
 //
-//  Live Activities for AI coding agents (Claude Code, Codex) and long terminal commands.
+//  Live Activities for AI coding agents (Claude Code, Codex, Antigravity CLI) and long terminal commands.
 //  Hooks report in through a URL (sandbox-friendly, never steals focus):
 //
 //    open -g "macisle://agent?tool=claude&event=start&id=<session>&title=<project>&app=<TERM_PROGRAM>"
 //
-//  events: start | attention | done | error | end (silently removes)      tools: claude | codex | shell
+//  events: start | attention | done | error | end (silently removes)      tools: claude | codex | agy | shell
 //  optional: detail=<text>  duration=<seconds>  status=<exit code>
 //
 
@@ -16,12 +16,13 @@ import Combine
 import SwiftUI
 
 enum AgentTool: String, Equatable {
-    case claude, codex, shell
+    case claude, codex, agy, shell
 
     var name: String {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
+        case .agy: return "Antigravity"
         case .shell: return tr("终端", "Terminal")
         }
     }
@@ -30,6 +31,7 @@ enum AgentTool: String, Equatable {
         switch self {
         case .claude: return "sparkle"
         case .codex: return "chevron.left.forwardslash.chevron.right"
+        case .agy: return "arrowtriangle.up.fill"
         case .shell: return "terminal.fill"
         }
     }
@@ -38,6 +40,7 @@ enum AgentTool: String, Equatable {
         switch self {
         case .claude: return Color(red: 0.85, green: 0.47, blue: 0.34)   // Claude clay
         case .codex: return Color(red: 0.55, green: 0.75, blue: 1.0)
+        case .agy: return Color(red: 0.62, green: 0.56, blue: 1.0)
         case .shell: return Color(red: 0.62, green: 0.9, blue: 0.55)
         }
     }
@@ -181,6 +184,8 @@ final class AgentCenter: ObservableObject {
             // A running Claude task reports at least once a minute while it works; silence for
             // 10 minutes means it was interrupted (usage limit, closed window…) without a Stop.
             (s.state == .working && s.tool == .claude && now.timeIntervalSince(s.updatedAt) > 10 * 60) ||
+            // Antigravity reports on every model call; a long tool run or a permission prompt can be quiet longer.
+            (s.state == .working && s.tool == .agy && now.timeIntervalSince(s.updatedAt) > 30 * 60) ||
             (s.isActive && now.timeIntervalSince(s.updatedAt) > 3 * 3600) ||
             (!s.isActive && now.timeIntervalSince(s.endedAt ?? s.updatedAt) > 12 * 3600)
         }
@@ -283,5 +288,14 @@ final class AgentCenter: ObservableObject {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
+    }
+}
+
+extension TimeInterval {
+    /// Formats a duration as `MM:SS` (or `H:MM:SS` when >= 1 hour).
+    var islandClock: String {
+        let total = max(0, Int(rounded(.down)))
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }

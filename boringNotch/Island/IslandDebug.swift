@@ -4,7 +4,7 @@
 //
 //  DEBUG-only remote control used for visual testing:
 //  echo open > ~/Library/Containers/theboringteam.boringnotch/Data/tmp/island-debug.txt
-//  commands: open | close | tab:<name> | timer[:sec] | pomodoro | awake | alert:<kind> | hud:<level>
+//  commands: open | close | tab:<name> | awake | alert:<kind> | hud:<level>
 //
 
 #if DEBUG
@@ -81,11 +81,6 @@ enum IslandDebug {
         let arg = parts.count > 1 ? parts[1] : ""
         NSLog("[Island] debug action %@", action)
         switch parts.first ?? "" {
-        case "screens":
-            // Converts every image in <container>/tmp/screens-in
-            let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("screens-in")
-            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-            StoreScreenshots.shared.process(files)
         case "show":
             vm.hideOnClosed = false
         case "mouse":
@@ -112,25 +107,12 @@ enum IslandDebug {
             UserDefaults.standard.set(arg != "off", forKey: "island.debug.simulateNotch")
             NotificationCenter.default.post(name: .notchHeightChanged, object: nil)
             vm.objectWillChange.send()
-        case "selfcheck":
-            IslandSelfCheck.shared.run()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-                for item in IslandSelfCheck.shared.items { log("CHECK \(item.status) | \(item.name) | \(item.detail)") }
-            }
         case "settings":
             SettingsWindowController.shared.showWindow()
         case "key":
             IslandKeyboard.toggle(vm)
         case "step":
             NotificationCenter.default.post(name: .islandStep, object: Int(arg) ?? 1)
-        case "dossier":
-            DossierCenter.shared.start(folder: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(arg.isEmpty ? "dossier-sample" : arg))
-        case "dossier-export":
-            DossierCenter.shared.export()
-        case "dossier-redact":
-            DossierCenter.shared.exportRedacted()
-        case "dossier-majority":
-            DossierCenter.shared.acceptMajorityForAll()
         case "swipe":
             // swipe:<totalDX>:<steps>:<dyNoise> – synthetic phased trackpad scroll through the real event path
             let f = arg.split(separator: ":").compactMap { Double($0) }
@@ -141,17 +123,13 @@ enum IslandDebug {
             withAnimation(IslandMotion.close) { vm.close() }
         case "tab":
             if let tab = IslandTab(rawValue: arg) { IslandUIState.shared.tab = tab }
-        case "timer":
-            if IslandTimer.shared.isActive { IslandTimer.shared.cancel() } else { IslandTimer.shared.start(seconds: Double(arg) ?? 300) }
-        case "pomodoro":
-            IslandTimer.shared.startPomodoro()
         case "awake":
             KeepAwakeManager.shared.toggle()
         case "alert":
             switch arg {
             case "power": IslandUIState.shared.flash(.power(plugged: true), duration: 4)
             case "track": IslandUIState.shared.flash(.track, duration: 4)
-            case "done": IslandUIState.shared.flash(.timerDone, duration: 4)
+            case "shot": IslandUIState.shared.flash(.screenshot, duration: 3)
             default: IslandUIState.shared.flash(.copied("Hello, Island"), duration: 4)
             }
         case "hud":

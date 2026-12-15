@@ -15,12 +15,11 @@ struct IslandRootView: View {
     @EnvironmentObject private var vm: BoringViewModel
     @ObservedObject private var coordinator = BoringViewCoordinator.shared
     @ObservedObject private var music = MusicManager.shared
-    @ObservedObject private var timer = IslandTimer.shared
     @ObservedObject private var awake = KeepAwakeManager.shared
     @ObservedObject private var battery = BatteryStatusViewModel.shared
     @ObservedObject private var ui = IslandUIState.shared
     @ObservedObject private var agents = AgentCenter.shared
-    @ObservedObject private var dossier = DossierCenter.shared
+    @ObservedObject private var shots = ScreenshotShelf.shared
 
     @Namespace private var namespace
     @State private var hovering = false
@@ -41,9 +40,7 @@ struct IslandRootView: View {
     private var activities: [IslandActivity] {
         var list: [IslandActivity] = []
         if agents.needsAttention != nil { list.append(.agent) }
-        if dossier.isBusy { list.append(.dossier) }
         if agents.needsAttention == nil, agents.primary != nil { list.append(.agent) }
-        if timer.isActive { list.append(.timer) }
         if coordinator.musicLiveActivityEnabled && (music.isPlaying || !music.isPlayerIdle) { list.append(.music) }
         if awake.isActive { list.append(.keepAwake) }
         return list
@@ -151,9 +148,8 @@ struct IslandRootView: View {
                 Button(tr("设置…", "Settings…")) { SettingsWindowController.shared.showWindow() }
                 Divider()
                 Button(awake.isActive ? tr("关闭防休眠", "Stop Keep Awake") : tr("防休眠", "Awake")) { awake.toggle() }
-                Button(timer.isActive ? tr("结束计时", "End Timer") : tr("开始番茄钟", "Start Pomodoro")) {
-                    timer.isActive ? timer.cancel() : timer.startPomodoro()
-                }
+                Button(tr("截图", "Take Screenshot")) { IslandActions.screenshot() }
+                Button(tr("切换深色模式", "Toggle Dark Mode")) { IslandActions.toggleDarkMode() }
                 Toggle(tr("显示摄像头", "Show Camera"), isOn: $ui.showCamera)
             }
 
@@ -191,25 +187,24 @@ struct IslandRootView: View {
             } else if ui.alert == .agent {
                 ui.tab = .agents
                 _ = IslandPredictor.shared.guess(available: available, dragging: dragging)
-            } else if ui.alert == .dossier {
-                ui.tab = .dossier
+            } else if ui.alert == .screenshot, available.contains(.shots) {
+                ui.tab = .shots
                 _ = IslandPredictor.shared.guess(available: available, dragging: dragging)
             } else if IslandSettings.shared.predict {
                 let guess = IslandPredictor.shared.guess(available: available, dragging: dragging)
                 ui.tab = guess.tab
                 // Explain the guess only when it isn't the obvious default.
-                ui.showHint(IslandSettings.shared.predictHint && guess.tab != .home && !guess.reason.isEmpty ? guess.reason : nil)
+                ui.showHint(IslandSettings.shared.predictHint && guess.tab != .shots && !guess.reason.isEmpty ? guess.reason : nil)
             } else {
                 _ = IslandPredictor.shared.guess(available: available, dragging: dragging)
                 if music.isPlaying, available.contains(.media) { ui.tab = .media }
-                else if !available.contains(ui.tab) { ui.tab = available.first ?? .home }
+                else if !available.contains(ui.tab) { ui.tab = available.first ?? .shots }
             }
             pendingTab = nil
             ui.dismissAlert()
-            UpcomingEvents.shared.refresh()
         }
         .onChange(of: coordinator.currentView) { _, view in
-            if view == .shelf && vm.notchState == .open && ![.dossier, .screens].contains(ui.tab) {
+            if view == .shelf && vm.notchState == .open && ui.tab != .shots {
                 let guess = IslandPredictor.shared.guess(
                     available: IslandTab.available(musicActive: !music.isPlayerIdle || music.isPlaying), dragging: true)
                 ui.tab = guess.tab
@@ -230,11 +225,10 @@ struct IslandRootView: View {
             // Background services start with the app, not when their card is first shown.
             _ = ClipboardHistory.shared
             _ = AgentCenter.shared
-            _ = DossierCenter.shared
+            _ = ScreenshotShelf.shared
             #if DEBUG
             IslandDebug.install(vm: vm)
             #endif
-            UpcomingEvents.shared.refresh()
         }
     }
 
@@ -270,17 +264,15 @@ struct IslandRootView: View {
     private func tab(for activity: IslandActivity) -> IslandTab {
         switch activity {
         case .agent: return .agents
-        case .dossier: return .dossier
-        case .timer: return .timer
         case .music: return .media
-        case .keepAwake, .charging: return .home
+        case .keepAwake, .charging: return .shots
         }
     }
 
     private func defaultTab() -> IslandTab {
         if ui.alert == .agent { return .agents }
         if let first = activities.first { return tab(for: first) }
-        return .home
+        return .shots
     }
 
     private func open(to tab: IslandTab?) {

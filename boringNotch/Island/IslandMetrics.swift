@@ -46,8 +46,6 @@ enum IslandPresentation: Equatable {
 /// Long-running activities that can live in the compact island (and its bubble).
 enum IslandActivity: String, CaseIterable, Equatable {
     case agent
-    case dossier
-    case timer
     case music
     case keepAwake
     case charging
@@ -60,19 +58,17 @@ enum IslandHUDKind: String, Equatable {
 enum IslandAlert: Equatable {
     case power(plugged: Bool)
     case track
-    case timerDone
     case copied(String)
     case agent
-    case dossier
+    case screenshot
 
     var key: String {
         switch self {
         case .power(let p): return "power.\(p)"
         case .track: return "track"
-        case .timerDone: return "timerDone"
         case .copied: return "copied"
         case .agent: return "agent"
-        case .dossier: return "dossier"
+        case .screenshot: return "screenshot"
         }
     }
 }
@@ -149,9 +145,7 @@ struct IslandMetrics {
         let h = compactHeight
         switch activity {
         case .agent: return h + 28
-        case .dossier: return h + 30
         case .music: return h + 8
-        case .timer: return h + 26
         case .keepAwake: return h + 2
         case .charging: return h + 20
         }
@@ -175,9 +169,8 @@ struct IslandMetrics {
             case .power: return CGSize(width: idleWidth + 2 * (h + 58), height: h)
             case .copied: return CGSize(width: idleWidth + 2 * (h + 70), height: h)
             case .track: return CGSize(width: max(270, idleWidth + 40), height: 62 + notchInset)
-            case .timerDone: return CGSize(width: max(270, idleWidth + 40), height: 62 + notchInset)
             case .agent: return CGSize(width: max(300, idleWidth + 40), height: 62 + notchInset)
-            case .dossier: return CGSize(width: max(300, idleWidth + 40), height: 62 + notchInset)
+            case .screenshot: return CGSize(width: max(270, idleWidth + 40), height: 62 + notchInset)
             }
         case .expanded(let tab):
             let card = Self.cardSize(for: tab)
@@ -190,11 +183,7 @@ struct IslandMetrics {
         switch tab {
         case .media: return CGSize(width: 278, height: 148)
         case .agents: return CGSize(width: 352, height: 148)
-        case .screens: return CGSize(width: 352, height: 148)
-        case .dossier: return CGSize(width: 410, height: 198)
-        case .home: return CGSize(width: 352, height: 148)
-        case .timer: return CGSize(width: 300, height: 148)
-        case .calendar: return CGSize(width: 352, height: 176)
+        case .shots: return CGSize(width: 420, height: 156)
         case .system: return CGSize(width: 352, height: 148)
         case .clipboard: return CGSize(width: 400, height: 152)
         case .shelf: return CGSize(width: 400, height: 168)
@@ -206,13 +195,13 @@ struct IslandMetrics {
             // Hardware-notch look: square top, rounded bottom.
             switch presentation {
             case .expanded: return Self.expandedRadius
-            case .alert(.track), .alert(.timerDone), .alert(.agent), .alert(.dossier): return 22
+            case .alert(.track), .alert(.agent), .alert(.screenshot): return 22
             default: return min(size.height / 2, 11)
             }
         }
         switch presentation {
         case .expanded: return Self.expandedRadius
-        case .alert(.track), .alert(.timerDone), .alert(.agent), .alert(.dossier): return 24
+        case .alert(.track), .alert(.agent), .alert(.screenshot): return 24
         default: return size.height / 2
         }
     }

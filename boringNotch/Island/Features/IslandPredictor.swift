@@ -22,7 +22,6 @@ final class IslandPredictor {
         var hourBucket: String
         var dragKind: DragKind
         var clipboardFresh: Bool
-        var meetingSoon: Bool
     }
 
     enum DragKind { case none, folder, images, files }
@@ -63,12 +62,7 @@ final class IslandPredictor {
                   case .text(let s) = item.content else { return false }
             return !ClipboardTransforms.suggestions(for: s).isEmpty
         }()
-        let meeting: Bool = {
-            guard let next = UpcomingEvents.shared.next else { return false }
-            let dt = next.start.timeIntervalSinceNow
-            return (dt > -300 && dt < 15 * 60)
-        }()
-        return Context(frontApp: front, hourBucket: bucket, dragKind: Self.dragKind(), clipboardFresh: clipFresh, meetingSoon: meeting)
+        return Context(frontApp: front, hourBucket: bucket, dragKind: Self.dragKind(), clipboardFresh: clipFresh)
     }
 
     private static func dragKind() -> DragKind {
@@ -102,43 +96,38 @@ final class IslandPredictor {
 
         if dragging {
             switch ctx.dragKind {
-            case .folder: bump(.dossier, 14, tr("你拖来的是一个文件夹", "you're dragging a folder"))
             case .images:
-                if Self.isDevApp(app) { bump(.screens, 10, tr("从开发工具拖来的截图", "screenshots from your dev tools")) }
                 bump(.shelf, 8, tr("暂存这些图片", "stash these images"))
-            case .files, .none: bump(.shelf, 9, tr("暂存拖来的文件", "stash the files you're dragging"))
+            case .folder, .files, .none: bump(.shelf, 9, tr("暂存拖来的文件", "stash the files you're dragging"))
             }
         }
 
-        let dossier = DossierCenter.shared
-        if dossier.isBusy || dossier.phase == .review { bump(.dossier, 7, dossier.isBusy ? tr("资料正在识别", "documents are being read") : tr("资料识别完成，等你核对", "the dossier is ready for review")) }
-        if IslandTimer.shared.isActive { bump(.timer, 4, tr("计时进行中", "a timer is running")) }
+        if let last = ScreenshotShelf.shared.items.first, Date.now.timeIntervalSince(last.date) < 90 {
+            bump(.shots, 9, tr("刚截了图", "you just took a screenshot"))
+        }
         // Like the iPhone: while something is playing, opening the island goes to the player.
         if MusicManager.shared.isPlaying { bump(.media, 8, tr("正在播放音乐", "music is playing")) }
-        if ctx.meetingSoon { bump(.home, 6, tr("会议马上开始", "a meeting starts soon")) }
         if ctx.clipboardFresh { bump(.clipboard, 5, tr("刚复制的内容可以一键转换", "what you just copied can be converted")) }
 
         // Front app.
         switch app {
         case "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
-             "com.anthropic.claudefordesktop", "com.openai.chat", "com.openai.codex":
+             "com.anthropic.claudefordesktop", "com.openai.chat", "com.openai.codex", "com.google.antigravity":
             bump(.agents, 3, tr("你在用终端 / AI 助手", "you're in a terminal / AI assistant"))
         case "com.apple.dt.Xcode", "com.apple.iphonesimulator", "com.apple.TestFlight", "com.apple.TransporterApp":
-            bump(.screens, 2.5, tr("你在做 App 上架相关的事", "you're working on an App Store release"))
             bump(.agents, 1, "")
             bump(.system, 1, "")
         case "com.apple.Music", "com.spotify.client", "com.bytedance.douyin.desktop", "com.netease.163music", "com.tencent.QQMusicMac":
             bump(.media, 3, tr("你在听歌 / 看视频", "you're listening / watching"))
         case "com.apple.finder":
             bump(.shelf, 2, tr("你在整理文件", "you're organising files"))
-            bump(.dossier, 2, tr("你在整理文件", "you're organising files"))
         case "com.tencent.xinWeChat", "com.tencent.qq", "com.microsoft.Word", "com.kingsoft.wpsoffice.mac", "org.libreoffice.script":
-            bump(.dossier, 2, tr("你在处理客户沟通 / 文档", "you're handling client messages / docs"))
+            bump(.shots, 1.5, "")
             bump(.clipboard, 2, tr("你在处理客户沟通 / 文档", "you're handling client messages / docs"))
         default:
             break
         }
-        bump(.home, 1, tr("概览", "Overview"))
+        bump(.shots, 1, tr("截图板", "Screenshots"))
 
         // Learned habits.
         for tab in available {
@@ -152,7 +141,7 @@ final class IslandPredictor {
         }
 
         let ranked = score.sorted { $0.value > $1.value }
-        let best = ranked.first?.key ?? available.first ?? .home
+        let best = ranked.first?.key ?? available.first ?? .shots
         let top = ranked.first?.value ?? 0
         let second = ranked.dropFirst().first?.value ?? 0
         let confidence = top <= 0 ? 0 : min(1, (top - second) / max(top, 1) + 0.2)
@@ -163,10 +152,6 @@ final class IslandPredictor {
         guessedTab = best
         manualSwitch = false
         return guess
-    }
-
-    private static func isDevApp(_ bundle: String) -> Bool {
-        ["com.apple.dt.Xcode", "com.apple.iphonesimulator", "com.apple.Preview", "com.apple.finder"].contains(bundle)
     }
 
     // MARK: Learning
