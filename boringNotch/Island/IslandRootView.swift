@@ -8,6 +8,7 @@
 
 import Combine
 import Defaults
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -20,6 +21,7 @@ struct IslandRootView: View {
     @ObservedObject private var ui = IslandUIState.shared
     @ObservedObject private var agents = AgentCenter.shared
     @ObservedObject private var shots = ScreenshotShelf.shared
+    @ObservedObject private var settings = IslandSettings.shared
 
     @Namespace private var namespace
     @State private var hovering = false
@@ -104,6 +106,11 @@ struct IslandRootView: View {
             flushTop: m.flushTop
         )
 
+        let morphKey = "\(p.key)|\(bubble?.rawValue ?? "-")|\(Int(size.width))x\(Int(size.height))"
+        let morphAnimation = animation(for: p)
+        let beatActive = music.isPlaying && p != .hidden && settings.beatPulse
+        let beatAnchorY: CGFloat = m.flushTop ? 0 : (m.topGap + size.height * scale / 2)
+
         ZStack(alignment: .top) {
             IslandBodyView(
                 geometry: geometry,
@@ -164,11 +171,32 @@ struct IslandRootView: View {
                         removal: .opacity.animation(.easeOut(duration: 0.1))
                     ))
             }
+
+            // Lightweight sibling rim-glow breath (never wraps main content).
+            IslandBeatGlowOverlay(
+                active: beatActive,
+                isExpanded: p.isExpanded,
+                intensity: CGFloat(settings.beatIntensity),
+                tint: Color.islandTint(music.avgColor),
+                geometry: geometry
+            )
         }
         .frame(width: IslandMetrics.windowSize.width, height: IslandMetrics.windowSize.height, alignment: .top)
         // One implicit animation for every presentation change (shape, bubble, size) so the
         // body, clip and content always share a single spring. Hover/press use explicit touch springs.
-        .animation(animation(for: p), value: "\(p.key)|\(bubble?.rawValue ?? "-")|\(Int(size.width))x\(Int(size.height))")
+        .animation(morphAnimation, value: morphKey)
+        // Drives native-VSync CALayer.transform directly on the hosting view with zero SwiftUI diffing.
+        .background(
+            IslandBeatLayerDriver(
+                active: beatActive,
+                isExpanded: p.isExpanded,
+                flushTop: m.flushTop,
+                pressed: pressed,
+                intensity: CGFloat(settings.beatIntensity),
+                anchorY: beatAnchorY
+            )
+            .allowsHitTesting(false)
+        )
         .preferredColorScheme(.dark)
         .sensoryFeedback(.alignment, trigger: hapticTick)
         .onChange(of: vm.notchState) { _, state in
@@ -226,6 +254,7 @@ struct IslandRootView: View {
             _ = ClipboardHistory.shared
             _ = AgentCenter.shared
             _ = ScreenshotShelf.shared
+            _ = MusicAudioAnalyzer.shared
             #if DEBUG
             IslandDebug.install(vm: vm)
             #endif
@@ -402,4 +431,246 @@ final class HoverDwell {
     var since = Date.distantFuture
     var armed = true
     func reset() { point = nil }
+}
+
+/// Lightweight sibling rim-glow pulse. Only modulates opacity at 30 fps (never re-strokes
+/// or wraps the main island view tree), so GPU shadow blur stays cached and nearly free.
+private struct IslandBeatGlowOverlay: View {
+    var active: Bool
+    var isExpanded: Bool
+    var intensity: CGFloat
+    var tint: Color
+    var geometry: IslandBodyGeometry
+
+    var body: some View {
+        let shape = IslandBodyShape(geometry: geometry)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active)) { context in
+            let _ = context.date
+            let glow: Double = active
+                ? Double(MusicAudioAnalyzer.shared.sample(isPlaying: true).glow * min(1.3, intensity) * (isExpanded ? 0.55 : 1.0))
+                : 0
+            shape
+                .stroke(tint.opacity(0.36), lineWidth: 0.9)
+                .shadow(color: tint.opacity(0.55), radius: 10, x: 0, y: 2)
+                .opacity(glow > 0.01 ? glow : 0)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Drives native-VSync (120/165 Hz) `CALayer.transform` directly on the island's hosting view
+/// via `NSView.displayLink` so drum-beat scale & micro-vibration have near-zero latency and
+/// trigger ZERO SwiftUI layout / view-graph invalidations.
+private struct IslandBeatLayerDriver: NSViewRepresentable {
+    var active: Bool
+    var isExpanded: Bool
+    var flushTop: Bool
+    var pressed: Bool
+    var intensity: CGFloat
+    var anchorY: CGFloat
+
+    func makeNSView(context: Context) -> BeatDriverNSView {
+        BeatDriverNSView()
+    }
+
+    func updateNSView(_ view: BeatDriverNSView, context: Context) {
+        view.configure(
+            active: active,
+            isExpanded: isExpanded,
+            flushTop: flushTop,
+            pressed: pressed,
+            intensity: intensity,
+            anchorY: anchorY
+        )
+    }
+}
+
+@MainActor
+private final class BeatDriverNSView: NSView {
+    private var active = false
+    private var isExpanded = false
+    private var flushTop = false
+    private var pressed = false
+    private var intensity: CGFloat = 1
+    private var anchorY: CGFloat = 18
+
+    private var gain: CGFloat = 0
+    private var expandedMix: CGFloat = 0
+    private var pressDamp: CGFloat = 1
+    private var lastTime: CFTimeInterval = 0
+
+    // Critically-damped physical spring driven by discrete drum-beat impulses.
+    private var springPos: CGFloat = 0
+    private var springVel: CGFloat = 0
+    private var smoothBass: CGFloat = 0
+    private var lastBeatCount: UInt64 = 0
+    private var hasSeededBeatCount = false
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            stopDisplayLink(resetTransform: true)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDisplayLink()
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    func configure(
+        active: Bool,
+        isExpanded: Bool,
+        flushTop: Bool,
+        pressed: Bool,
+        intensity: CGFloat,
+        anchorY: CGFloat
+    ) {
+        self.active = active
+        self.isExpanded = isExpanded
+        self.flushTop = flushTop
+        self.pressed = pressed
+        self.intensity = intensity
+        self.anchorY = anchorY
+        if active && gain == 0 && lastTime == 0 {
+            gain = 1
+            expandedMix = isExpanded ? 1 : 0
+        }
+        updateDisplayLink()
+    }
+
+    private func updateDisplayLink() {
+        guard window != nil else {
+            stopDisplayLink(resetTransform: true)
+            return
+        }
+        let shouldRun = active || gain > 0.002 || abs(springPos) > 0.002 || abs(springVel) > 0.01
+        if shouldRun {
+            if displayLink == nil {
+                let link = self.displayLink(target: self, selector: #selector(tick))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+                lastTime = 0
+                hasSeededBeatCount = false
+            }
+        } else {
+            stopDisplayLink(resetTransform: true)
+        }
+    }
+
+    private func stopDisplayLink(resetTransform: Bool) {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTime = 0
+        springPos = 0
+        springVel = 0
+        smoothBass = 0
+        hasSeededBeatCount = false
+        if resetTransform, let layer = window?.contentView?.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.sublayerTransform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+    }
+
+    @objc private func tick() {
+        guard let rootView = window?.contentView else { return }
+        if !rootView.wantsLayer { rootView.wantsLayer = true }
+        guard let layer = rootView.layer else { return }
+
+        let now = CACurrentMediaTime()
+        let dt = lastTime > 0 ? min(0.04, max(1.0 / 240.0, now - lastTime)) : (1.0 / 120.0)
+        lastTime = now
+
+        let targetGain: CGFloat = active ? 1 : 0
+        gain += (targetGain - gain) * min(1, CGFloat(dt) * (active ? 18 : 10))
+        if abs(targetGain - gain) < 0.002 { gain = targetGain }
+
+        let targetExp: CGFloat = isExpanded ? 1 : 0
+        expandedMix += (targetExp - expandedMix) * min(1, CGFloat(dt) * 10)
+
+        let targetDamp: CGFloat = pressed ? 0.2 : 1.0
+        pressDamp += (targetDamp - pressDamp) * min(1, CGFloat(dt) * 18)
+
+        let audio = MusicAudioAnalyzer.shared.sample(isPlaying: active)
+
+        if active {
+            if !hasSeededBeatCount {
+                lastBeatCount = audio.beatCount
+                hasSeededBeatCount = true
+            } else if audio.beatCount != lastBeatCount {
+                lastBeatCount = audio.beatCount
+                // Smooth critically-damped velocity kick: starts moving on frame 0 with zero teleport/snap.
+                let strength = max(0.45, min(1.0, audio.beatStrength))
+                springVel = min(84, springVel + strength * 64.0)
+            }
+        }
+
+        // Integrate critically-damped spring (k=680, c=48 => ~35 ms smooth peak ~0.90, ~130 ms settle).
+        let subSteps = dt > (1.0 / 90.0) ? 2 : 1
+        let h = CGFloat(dt) / CGFloat(subSteps)
+        for _ in 0..<subSteps {
+            let accel = -680.0 * springPos - 48.0 * springVel
+            springVel += accel * h
+            springPos += springVel * h
+            if springPos < 0 {
+                springPos = 0
+                if springVel < 0 { springVel = 0 }
+            } else if springPos > 1.35 {
+                springPos = 1.35
+                if springVel > 0 { springVel = 0 }
+            }
+        }
+
+        // Smooth sub-bass breathing floor for sustained 808s without any jitter.
+        let bassTarget: CGFloat = active ? audio.bassEnergy : 0
+        smoothBass += (bassTarget - smoothBass) * min(1, CGFloat(dt) * 12)
+
+        if !active && gain <= 0.002 && springPos <= 0.002 && abs(springVel) <= 0.01 && smoothBass <= 0.002 {
+            stopDisplayLink(resetTransform: true)
+            return
+        }
+
+        let eff = gain * intensity * pressDamp
+
+        // Clean speaker-diaphragm radial thump + subtle vertical bass nudge (zero horizontal twitching).
+        let scaleAmpX = (0.032 * (1 - expandedMix) + 0.008 * expandedMix) * eff
+        let scaleAmpY = (0.048 * (1 - expandedMix) + 0.010 * expandedMix) * eff
+        let bassAmpX = (0.007 * (1 - expandedMix) + 0.002 * expandedMix) * eff
+        let bassAmpY = (0.010 * (1 - expandedMix) + 0.003 * expandedMix) * eff
+        let nudgeY = (0.95 * (1 - expandedMix) + 0.25 * expandedMix) * eff
+
+        let scaleX = 1.0 + springPos * scaleAmpX + smoothBass * bassAmpX
+        let scaleY = 1.0 + springPos * scaleAmpY + smoothBass * bassAmpY
+        let offsetY = springPos * nudgeY
+
+        // sublayerTransform pivots around root layer's anchorPoint (verified with CALayer.convert)
+        // and is NEVER overwritten by AppKit or NSHostingView layout passes.
+        let b = layer.bounds
+        let ax = b.width * layer.anchorPoint.x
+        let ay = b.height * layer.anchorPoint.y
+        let px = b.width * 0.5
+        let py = layer.isGeometryFlipped ? anchorY : (b.height - anchorY)
+        let dx = px - ax
+        let dy = py - ay
+        let ty = layer.isGeometryFlipped ? offsetY : -offsetY
+
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, dx, dy + ty, 0)
+        t = CATransform3DScale(t, scaleX, scaleY, 1)
+        t = CATransform3DTranslate(t, -dx, -dy, 0)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.sublayerTransform = t
+        CATransaction.commit()
+    }
 }

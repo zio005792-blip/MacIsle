@@ -23,6 +23,10 @@ final class IslandSettings: ObservableObject {
     @AppStorage("island.predict") var predict: Bool = true
     /// Show the "猜你想用 · reason" chip.
     @AppStorage("island.predict.hint") var predictHint: Bool = true
+    /// Subtle scale pulse & micro-vibration of the island on music drum beats.
+    @AppStorage("island.music.beatPulse") var beatPulse: Bool = true
+    /// Strength multiplier for the music beat vibration (0.4…1.8).
+    @AppStorage("island.music.beatIntensity") var beatIntensity: Double = 1.0
     @AppStorage("island.tabs.hidden") private var hiddenRaw: String = ""
     @AppStorage("island.tabs.order") private var orderRaw: String = ""
 

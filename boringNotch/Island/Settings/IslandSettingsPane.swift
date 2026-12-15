@@ -25,6 +25,7 @@ struct IslandSettingsPane: View {
     @Default(.menubarIcon) private var menubarIcon
     @ObservedObject private var coordinator = BoringViewCoordinator.shared
     @ObservedObject private var hudAccess = HUDAccess.shared
+    @ObservedObject private var audio = MusicAudioAnalyzer.shared
 
     var body: some View {
         Form {
@@ -144,6 +145,35 @@ struct IslandSettingsPane: View {
                 }
                 .onChange(of: mediaSource) { _, _ in
                     NotificationCenter.default.post(name: .mediaControllerChanged, object: nil)
+                }
+                Toggle(tr("随音乐鼓点微微震动", "Vibrate subtly to music beats"), isOn: $settings.beatPulse)
+                if settings.beatPulse {
+                    LabeledContent(tr("鼓点震动强度", "Beat intensity")) {
+                        HStack {
+                            Slider(value: $settings.beatIntensity, in: 0.4...1.8, step: 0.1).frame(width: 180)
+                            Text("\(Int((settings.beatIntensity * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                        }
+                    }
+                }
+                if audio.status == .live {
+                    Label(tr("已接入实时系统音频频谱与鼓点检测", "Live system audio spectrum & beat detection active"), systemImage: "waveform.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if audio.status == .silentOrUnauthorized || audio.status == .unavailable {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(tr("未检测到实时系统音频信号（当前使用节奏模拟）。在「系统设置 › 隐私与安全性 › 录屏与系统录音 › 仅系统录音」中允许 MacIsle 后，即可实时同步真实音乐频谱与鼓点。",
+                                "No live system audio signal detected (using rhythmic fallback). Allow MacIsle under System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only for real-time spectrum and drum beats."))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button(tr("打开系统音频权限设置", "Open System Audio Settings")) {
+                                MusicAudioAnalyzer.openAudioCaptureSettings()
+                            }
+                            Button(tr("重新检测", "Retry")) {
+                                audio.retryTap()
+                            }
+                        }
+                    }
+                    .font(.caption)
                 }
                 Toggle(tr("用灵动岛显示音量 / 亮度（需要辅助功能权限）", "Show volume / brightness on the island (needs Accessibility)"),
                        isOn: Binding(get: { hudAccess.isOn }, set: { hudAccess.setEnabled($0) }))

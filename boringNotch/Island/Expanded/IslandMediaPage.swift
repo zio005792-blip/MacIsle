@@ -46,9 +46,9 @@ struct IslandMediaPage: View {
             .offset(x: 74, y: 31)
 
             // Live waveform, tinted with the artwork colour
-            IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 5, barWidth: 2, spacing: 1.6)
-                .frame(width: 17, height: 12)
-                .offset(x: 278 - 20 - 17, y: 33)
+            IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 5, barWidth: 2.2, spacing: 1.8)
+                .frame(width: 20, height: 16)
+                .offset(x: 278 - 20 - 20, y: 31)
 
             // Scrubber row
             IslandScrubber(tint: tint)

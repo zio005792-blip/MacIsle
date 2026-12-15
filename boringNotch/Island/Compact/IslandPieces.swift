@@ -5,47 +5,227 @@
 //  Small reusable building blocks: waveform, rings, album art, transitions.
 //
 
+import AppKit
+import QuartzCore
 import SwiftUI
 
 // MARK: - Waveform
 
-/// Live-activity style equaliser bars. Pure function of time, so it stays perfectly
-/// smooth at any refresh rate (165 Hz included) and costs nothing when paused.
-struct IslandWaveform: View {
+/// Live-activity style equaliser bars rendered as native hardware-composited CALayers
+/// driven directly by `NSView.displayLink` (`CADisplayLink`).
+///
+/// Driving CALayers directly eliminates SwiftUI Canvas diffing/freeze bugs and removes
+/// 60-120 fps SwiftUI view-graph / layout overhead completely.
+struct IslandWaveform: NSViewRepresentable {
     var color: Color
     var isPlaying: Bool
     var bars: Int = 4
     var barWidth: CGFloat = 2.6
     var spacing: CGFloat = 2.2
 
-    @State private var level: CGFloat = 0
+    func makeNSView(context: Context) -> WaveformBarNSView {
+        WaveformBarNSView(color: color, isPlaying: isPlaying, bars: bars, barWidth: barWidth, spacing: spacing)
+    }
 
-    private static let speeds: [Double] = [5.3, 7.1, 6.2, 8.4, 5.9, 7.7]
-    private static let phases: [Double] = [0.0, 1.7, 3.1, 0.9, 2.4, 4.0]
+    func updateNSView(_ view: WaveformBarNSView, context: Context) {
+        view.configure(color: color, isPlaying: isPlaying, bars: bars, barWidth: barWidth, spacing: spacing)
+    }
+}
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !isPlaying && level == 0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            Canvas { ctx, size in
-                let total = CGFloat(bars) * barWidth + CGFloat(bars - 1) * spacing
-                var x = (size.width - total) / 2
-                for i in 0..<bars {
-                    let s = Self.speeds[i % Self.speeds.count]
-                    let p = Self.phases[i % Self.phases.count]
-                    // Two detuned sines give an organic, non-repeating motion.
-                    let wave = 0.55 + 0.30 * sin(t * s + p) + 0.15 * sin(t * s * 1.73 + p * 2)
-                    let amp = max(0.18, min(1, CGFloat(wave))) * level + 0.18 * (1 - level)
-                    let h = max(barWidth, size.height * amp)
-                    let rect = CGRect(x: x, y: (size.height - h) / 2, width: barWidth, height: h)
-                    ctx.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2), with: .color(color))
-                    x += barWidth + spacing
-                }
+@MainActor
+final class WaveformBarNSView: NSView {
+    private var barCGColor: CGColor
+    private var isPlaying: Bool
+    private var bars: Int
+    private var barWidth: CGFloat
+    private var spacing: CGFloat
+
+    private var barLayers: [CALayer] = []
+    private var displayed: [CGFloat]
+    private var gain: CGFloat
+    private var lastTime: CFTimeInterval = 0
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(color: Color, isPlaying: Bool, bars: Int, barWidth: CGFloat, spacing: CGFloat) {
+        self.barCGColor = NSColor(color).cgColor
+        self.isPlaying = isPlaying
+        self.bars = max(1, bars)
+        self.barWidth = barWidth
+        self.spacing = spacing
+        self.gain = isPlaying ? 1 : 0
+        self.displayed = Array(repeating: 0.12, count: max(1, bars))
+        super.init(frame: .zero)
+        wantsLayer = true
+        rebuildBarLayersIfNeeded()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            stopDisplayLink()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        rebuildBarLayersIfNeeded()
+        layoutBars(dt: 0)
+        updateDisplayLink()
+    }
+
+    override func layout() {
+        super.layout()
+        rebuildBarLayersIfNeeded()
+        layoutBars(dt: 0)
+    }
+
+    func configure(color: Color, isPlaying: Bool, bars: Int, barWidth: CGFloat, spacing: CGFloat) {
+        let newColor = NSColor(color).cgColor
+        let count = max(1, bars)
+        let colorChanged = newColor != barCGColor
+        let geomChanged = count != self.bars || barWidth != self.barWidth || spacing != self.spacing
+
+        self.barCGColor = newColor
+        self.isPlaying = isPlaying
+        self.bars = count
+        self.barWidth = barWidth
+        self.spacing = spacing
+
+        if geomChanged {
+            if displayed.count != count {
+                displayed = Array(repeating: 0.12, count: count)
             }
+            rebuildBarLayersIfNeeded()
         }
-        .onAppear { level = isPlaying ? 1 : 0 }
-        .onChange(of: isPlaying) { _, playing in
-            withAnimation(.easeInOut(duration: 0.35)) { level = playing ? 1 : 0 }
+        if colorChanged || geomChanged {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for bar in barLayers {
+                bar.backgroundColor = barCGColor
+                bar.cornerRadius = barWidth / 2
+            }
+            CATransaction.commit()
         }
+        if !isPlaying && displayLink == nil {
+            layoutBars(dt: 0)
+        }
+        updateDisplayLink()
+    }
+
+    private func rebuildBarLayersIfNeeded() {
+        guard let root = layer else { return }
+        guard barLayers.count != bars else { return }
+        for old in barLayers { old.removeFromSuperlayer() }
+        barLayers.removeAll(keepingCapacity: true)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        for _ in 0..<bars {
+            let bar = CALayer()
+            bar.backgroundColor = barCGColor
+            bar.cornerRadius = barWidth / 2
+            bar.cornerCurve = .continuous
+            bar.contentsScale = scale
+            bar.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "backgroundColor": NSNull()]
+            root.addSublayer(bar)
+            barLayers.append(bar)
+        }
+        CATransaction.commit()
+    }
+
+    private func updateDisplayLink() {
+        guard window != nil else {
+            stopDisplayLink()
+            return
+        }
+        let settled = !isPlaying && gain <= 0.004 && displayed.allSatisfy { $0 <= 0.13 }
+        if isPlaying || !settled {
+            if displayLink == nil {
+                let link = self.displayLink(target: self, selector: #selector(tick))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+                lastTime = 0
+            }
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTime = 0
+    }
+
+    @objc private func tick() {
+        let now = CACurrentMediaTime()
+        let dt = lastTime > 0 ? min(0.05, max(1.0 / 240.0, now - lastTime)) : (1.0 / 60.0)
+        lastTime = now
+        layoutBars(dt: dt)
+
+        if !isPlaying && gain <= 0.004 && displayed.allSatisfy({ $0 <= 0.13 }) {
+            stopDisplayLink()
+        }
+    }
+
+    private func layoutBars(dt: Double) {
+        guard !barLayers.isEmpty, bounds.width > 0, bounds.height > 0 else { return }
+
+        if dt > 0 {
+            let targetGain: CGFloat = isPlaying ? 1 : 0
+            let gainRate: CGFloat = isPlaying ? 18 : 10
+            gain += (targetGain - gain) * min(1, CGFloat(dt) * gainRate)
+            if abs(targetGain - gain) < 0.004 { gain = targetGain }
+        }
+
+        let audio = MusicAudioAnalyzer.shared.sample(isPlaying: isPlaying)
+        let levels = audio.barLevels(count: bars)
+        let beatBoost = audio.beatPulse * 0.34
+
+        let total = CGFloat(bars) * barWidth + CGFloat(bars - 1) * spacing
+        var x = (bounds.width - total) / 2
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in 0..<bars {
+            let rawTarget: CGFloat
+            if isPlaying {
+                let beatWeight: CGFloat = (i == 0 || i == 1) ? 1.0 : 0.45
+                let boosted = min(1, levels[i] + beatBoost * beatWeight)
+                rawTarget = 0.12 + 0.88 * boosted
+            } else {
+                rawTarget = 0.12
+            }
+            let targetAmp = rawTarget * gain + 0.12 * (1 - gain)
+
+            let next: CGFloat
+            if dt > 0 {
+                let cur = displayed[i]
+                let rate: CGFloat = targetAmp > cur ? 95 : 26
+                next = cur + (targetAmp - cur) * min(1, CGFloat(dt) * rate)
+                displayed[i] = next
+            } else {
+                next = isPlaying ? targetAmp : 0.12
+                displayed[i] = next
+            }
+
+            let h = max(barWidth, bounds.height * max(0.12, min(1, next)))
+            let y = (bounds.height - h) / 2
+            barLayers[i].frame = CGRect(x: x, y: y, width: barWidth, height: h)
+            x += barWidth + spacing
+        }
+        CATransaction.commit()
     }
 }
 

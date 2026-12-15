@@ -83,8 +83,8 @@ struct IslandCompactContent: View {
                 IslandAlbumArt(image: music.albumArt, size: h - 6, radius: (h - 6) * 0.26, dimmed: !music.isPlaying)
                     .matchedGeometryEffect(id: "island.art", in: namespace)
             } trailing: {
-                IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2, spacing: 1.8)
-                    .frame(width: 16, height: h * 0.5)
+                IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.3, spacing: 2.0)
+                    .frame(width: 18, height: max(15, h - 8))
             }
         case .keepAwake:
             IslandCompactLayout(size: size, sideWidth: side) {
@@ -197,8 +197,8 @@ struct IslandCompactContent: View {
                 }
                 .lineLimit(1)
                 Spacer(minLength: 8)
-                IslandWaveform(color: tint, isPlaying: music.isPlaying)
-                    .frame(width: 24, height: 14)
+                IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.6, spacing: 2.2)
+                    .frame(width: 24, height: 18)
             }
             .padding(.horizontal, 12)
             .frame(width: size.width, height: size.height)

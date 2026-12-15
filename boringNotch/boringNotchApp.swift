@@ -68,6 +68,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(observer)
             screenUnlockedObserver = nil
         }
+        MusicAudioAnalyzer.shared.stopImmediately()
         MusicManager.shared.destroy()
         cleanupDragDetectors()
         cleanupWindows()
@@ -233,10 +234,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             window.disableSkyLight()
         }
 
-        window.contentView = NSHostingView(
+        // Wrap NSHostingView in a plain layer-backed container so BeatDriverNSView can drive
+        // container.layer.sublayerTransform without AppKit/SwiftUI resetting it on layout.
+        let container = NSView(frame: NSRect(origin: .zero, size: rect.size))
+        container.wantsLayer = true
+        let hostingView = NSHostingView(
             rootView: IslandRootView()
                 .environmentObject(viewModel)
         )
+        hostingView.frame = container.bounds
+        hostingView.autoresizingMask = [.width, .height]
+        container.addSubview(hostingView)
+        window.contentView = container
 
         window.orderFrontRegardless()
         NotchSpaceManager.shared.notchSpace.windows.insert(window)
