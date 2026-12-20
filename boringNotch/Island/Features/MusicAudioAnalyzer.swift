@@ -41,7 +41,7 @@ struct AudioVisualSample {
     var beatCount: UInt64 = 0
     /// Strength (0...1) of the most recent detected drum beat.
     var beatStrength: CGFloat = 0
-    /// True when driven by real system audio samples (false when using rhythmic fallback).
+    /// True when driven by real system audio samples.
     var isLiveAudio: Bool = false
 
     func barLevels(count: Int) -> [CGFloat] {
@@ -259,53 +259,12 @@ final class MusicAudioAnalyzer: ObservableObject {
                 glow: glow,
                 beatCount: raw.beatCount,
                 beatStrength: CGFloat(raw.lastBeatStrength),
-                isLiveAudio: true
+                isLiveAudio: liveAge < 2.5
             )
         }
 
-        // Graceful rhythmic fallback when System Audio permission hasn't been granted yet,
-        // or on macOS < 14.2. Never freezes into flat dots.
-        return syntheticSample(at: now)
-    }
-
-    private nonisolated func syntheticSample(at t: CFTimeInterval) -> AudioVisualSample {
-        // Energetic ~120 BPM groove with full dynamic range for unauthorized fallback.
-        let beatPeriod = 0.5
-        let beatPos = t / beatPeriod
-        let beatIdx = Int(floor(beatPos))
-        let frac = beatPos - floor(beatPos)
-        let age = frac * beatPeriod
-
-        let accent: CGFloat = (beatIdx % 2 == 0) ? 0.85 : 0.55
-        let pulse = accent * CGFloat(exp(-age * 13.5))
-        let sign: CGFloat = (beatIdx % 2 == 0) ? 1 : -1
-        let vibeX = age < 0.10 ? sign * accent * 0.65 * CGFloat(exp(-age * 32.0) * cos(age * 175.0)) : 0
-        let vibeY = age < 0.12 ? accent * 0.65 * CGFloat(exp(-age * 20.0)) : 0
-
-        func wave(_ speed: Double, _ phase: Double, _ beatBoost: CGFloat) -> CGFloat {
-            let s1 = 0.5 + 0.5 * sin(t * speed + phase)
-            let s2 = 0.5 + 0.5 * sin(t * speed * 1.67 + phase * 2.1)
-            let shaped = pow(s1 * 0.65 + s2 * 0.35, 1.4)
-            return max(0.05, min(1.0, CGFloat(shaped) * 0.72 + pulse * beatBoost))
-        }
-
-        let b0 = wave(7.2, 0.2, 0.75)
-        let b1 = wave(9.4, 1.5, 0.55)
-        let b2 = wave(11.3, 2.8, 0.38)
-        let b3 = wave(8.7, 0.9, 0.34)
-        let b4 = wave(13.1, 3.7, 0.28)
-
-        return AudioVisualSample(
-            b0: b0, b1: b1, b2: b2, b3: b3, b4: b4,
-            beatPulse: pulse * 0.8,
-            bassEnergy: b0 * 0.55,
-            vibeX: vibeX,
-            vibeY: vibeY,
-            glow: pulse * 0.7,
-            beatCount: UInt64(max(0, beatIdx)),
-            beatStrength: accent * 0.75,
-            isLiveAudio: false
-        )
+        // A missing or unauthorized source must not create beat or level events.
+        return AudioVisualSample()
     }
 
     #if DEBUG

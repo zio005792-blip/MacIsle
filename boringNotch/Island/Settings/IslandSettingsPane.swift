@@ -138,6 +138,7 @@ struct IslandSettingsPane: View {
             }
 
             Section(tr("媒体与系统", "Media & System")) {
+                Button(tr("打开光轨工作台…", "Open Light Studio…")) { DeskWindow.shared.show() }
                 Picker(tr("音乐信息来源", "Now Playing source"), selection: $mediaSource) {
                     ForEach(MediaControllerType.allCases) { type in
                         Text(type == .nowPlaying ? tr("所有应用（推荐）", "All apps (recommended)") : type.rawValue).tag(type)
@@ -161,8 +162,8 @@ struct IslandSettingsPane: View {
                         .foregroundStyle(.secondary)
                 } else if audio.status == .silentOrUnauthorized || audio.status == .unavailable {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(tr("未检测到实时系统音频信号（当前使用节奏模拟）。在「系统设置 › 隐私与安全性 › 录屏与系统录音 › 仅系统录音」中允许 MacIsle 后，即可实时同步真实音乐频谱与鼓点。",
-                                "No live system audio signal detected (using rhythmic fallback). Allow MacIsle under System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only for real-time spectrum and drum beats."))
+                        Text(tr("未检测到实时系统音频信号。在「系统设置 › 隐私与安全性 › 录屏与系统录音 › 仅系统录音」中允许 MacIsle 后，即可实时同步真实音乐频谱与鼓点。",
+                                "No live system audio signal detected. Allow MacIsle under System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only for real-time spectrum and drum beats."))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             Button(tr("打开系统音频权限设置", "Open System Audio Settings")) {

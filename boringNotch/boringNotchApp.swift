@@ -18,6 +18,7 @@ struct MacIsleApp: App {
 
     var body: some Scene {
         MenuBarExtra("MacIsle", systemImage: "capsule.fill", isInserted: $showMenuBarIcon) {
+            Button(tr("光轨工作台…", "Light Studio…")) { DeskWindow.shared.show() }
             Button(tr("设置…", "Settings…")) {
                 DispatchQueue.main.async { SettingsWindowController.shared.showWindow() }
             }
@@ -78,6 +79,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func onScreenLocked(_ notification: Notification) {
         isScreenLocked = true
+        DeskWindow.shared.desk.disconnect()
         if !Defaults[.showOnLockScreen] {
             cleanupWindows()
         } else {
@@ -88,6 +90,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func onScreenUnlocked(_ notification: Notification) {
         isScreenLocked = false
+        DeskWindow.shared.desk.connectIfAuto()
         if !Defaults[.showOnLockScreen] {
             adjustWindowPosition(changeAlpha: true)
         } else {
@@ -403,8 +406,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         setupDragDetectors()
+        DeskWindow.shared.desk.connectIfAuto()
 
-        if coordinator.firstLaunch {
+        if CommandLine.arguments.contains("--desk-settings") {
+            DispatchQueue.main.async {
+                let studio = DeskWindow.shared
+                studio.show()
+                if let window = studio.window, let area = window.screen?.visibleFrame {
+                    window.setFrameOrigin(NSPoint(x: area.minX + 32, y: max(area.minY, area.midY - window.frame.height / 2)))
+                }
+            }
+        } else if coordinator.firstLaunch {
             coordinator.firstLaunch = false
             DispatchQueue.main.async { SettingsWindowController.shared.showWindow() }
         }
