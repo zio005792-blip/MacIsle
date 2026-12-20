@@ -18,6 +18,8 @@ struct DeskOptions: Codable {
     var gestures = false
     var douyinGestures = true
     var radar = false
+    var cameraPresence = false
+    var presenceDelay = 30.0
     var autoConnect = true
 
     init() {}
@@ -37,6 +39,8 @@ struct DeskOptions: Codable {
         gestures = try c.decodeIfPresent(Bool.self, forKey: .gestures) ?? false
         douyinGestures = try c.decodeIfPresent(Bool.self, forKey: .douyinGestures) ?? true
         radar = try c.decodeIfPresent(Bool.self, forKey: .radar) ?? false
+        cameraPresence = try c.decodeIfPresent(Bool.self, forKey: .cameraPresence) ?? false
+        presenceDelay = try c.decodeIfPresent(Double.self, forKey: .presenceDelay) ?? 30.0
         autoConnect = try c.decodeIfPresent(Bool.self, forKey: .autoConnect) ?? true
     }
 }

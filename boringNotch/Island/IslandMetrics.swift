@@ -61,6 +61,7 @@ enum IslandAlert: Equatable {
     case copied(String)
     case agent
     case screenshot
+    case desk(icon: String, text: String)
 
     var key: String {
         switch self {
@@ -69,6 +70,7 @@ enum IslandAlert: Equatable {
         case .copied: return "copied"
         case .agent: return "agent"
         case .screenshot: return "screenshot"
+        case .desk(_, let t): return "desk.\(t)"
         }
     }
 }
@@ -168,6 +170,7 @@ struct IslandMetrics {
             switch alert {
             case .power: return CGSize(width: idleWidth + 2 * (h + 58), height: h)
             case .copied: return CGSize(width: idleWidth + 2 * (h + 70), height: h)
+            case .desk: return CGSize(width: idleWidth + 2 * (h + 78), height: h)
             case .track: return CGSize(width: max(270, idleWidth + 40), height: 62 + notchInset)
             case .agent: return CGSize(width: max(300, idleWidth + 40), height: 62 + notchInset)
             case .screenshot: return CGSize(width: max(270, idleWidth + 40), height: 62 + notchInset)

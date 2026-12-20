@@ -267,6 +267,23 @@ struct IslandCompactContent: View {
                     .truncationMode(.tail)
                     .padding(.trailing, 6)
             }
+        case .desk(let icon, let text):
+            IslandCompactLayout(size: size, sideWidth: metrics.compactHeight + 78) {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11.5, weight: .bold))
+                    Text(tr("光轨", "Desk"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.38, green: 0.93, blue: 0.87))
+            } trailing: {
+                Text(text)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.trailing, 6)
+            }
         }
     }
 

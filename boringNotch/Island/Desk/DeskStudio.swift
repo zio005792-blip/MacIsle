@@ -34,7 +34,7 @@ struct DeskStudio: View {
     @State var page = 0
     @State private var confirm = false
     let accent = Color(red:0.38,green:0.93,blue:0.87)
-    let tabs = ["氛围灯","隔空手势","蓝牙雷达","设备"]
+    let tabs = ["氛围灯","隔空手势","离席感知","设备"]
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             HStack {
@@ -143,10 +143,10 @@ struct DeskStudio: View {
         }
     }
     var gestures: some View {
-        VStack(alignment:.leading,spacing:12) {
+        VStack(alignment:.leading,spacing:10) {
             HStack(alignment:.top,spacing:14) {
                 cameraPreviewBox
-                VStack(alignment:.leading,spacing:11) {
+                VStack(alignment:.leading,spacing:9) {
                     Toggle("摄像头实时预览",isOn:$d.cameraPreviewOn).disabled(!d.online)
                     Toggle("光轨隔空手势（音量/切歌/暂停继续）",isOn:$d.options.gestures).disabled(!d.online)
                     Toggle("抖音前台联动（翻掌切视频/握拳暂停继续/横移音量）",isOn:$d.options.douyinGestures).disabled(!d.online)
@@ -176,14 +176,40 @@ struct DeskStudio: View {
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }
-            if let value = d.level, d.online {
-                HStack {
-                    ProgressView(value:value)
-                    Text("\(Int(value*100))%").monospacedDigit()
+            // In-app Flip Calibration + Diagnostics bar
+            HStack(spacing:10) {
+                switch d.calibration {
+                case .idle:
+                    Button("校准翻掌（10 次）") { d.startCalibration() }
+                        .buttonStyle(.bordered).controlSize(.small).disabled(!d.online)
+                    if d.isCustomFanModel {
+                        Button("恢复默认") { d.resetFanModel() }
+                            .buttonStyle(.borderless).controlSize(.small).foregroundStyle(.secondary)
+                    }
+                case .collectNext(let n):
+                    Label("请翻掌「下一个」 \(n)/5",systemImage:"hand.wave.fill").foregroundStyle(.orange).font(.callout.bold())
+                    Button("取消") { d.cancelCalibration() }.buttonStyle(.bordered).controlSize(.small)
+                case .collectPrevious(let n):
+                    Label("请翻掌「上一个」 \(n)/5",systemImage:"hand.wave.fill").foregroundStyle(accent).font(.callout.bold())
+                    Button("取消") { d.cancelCalibration() }.buttonStyle(.bordered).controlSize(.small)
+                case .done(let msg):
+                    Text(msg).font(.callout).foregroundStyle(accent)
+                    Button("重新校准") { d.startCalibration() }.buttonStyle(.bordered).controlSize(.small).disabled(!d.online)
+                }
+                Spacer()
+                Button(d.isRecordingTrace ? "录制中…" : "录制诊断 10s") {
+                    if !d.isRecordingTrace { d.startRecordingTrace(seconds: 10) }
+                }.buttonStyle(.bordered).controlSize(.small).disabled(!d.online || d.isRecordingTrace)
+            }
+            HStack(spacing:10) {
+                Text(d.telemetryLine).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                if !d.lastTraceSummary.isEmpty {
+                    Text(d.lastTraceSummary).font(.caption).foregroundStyle(accent).lineLimit(1)
+                } else if let latest = d.recentEvents.first {
+                    Text(latest).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Text("MacIsle 已原生内置 USB 视觉识别（无需再开「挥掌」）：张掌停稳 0.3s 慢移调音量/进度，左右快挥切歌，握拳 0.32s 暂停；抖音前台时上下快挥切视频。")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
     var cameraPreviewBox: some View {
@@ -226,7 +252,16 @@ struct DeskStudio: View {
         .overlay(RoundedRectangle(cornerRadius:14).stroke(.white.opacity(0.12)))
     }
     var radar: some View {
-        VStack(alignment:.leading,spacing:12) {
+        VStack(alignment:.leading,spacing:11) {
+            // Camera presence detection (works without BLE / unaffected by iPhone MAC rotation)
+            HStack {
+                Toggle("摄像头离席感知（纯本地，免蓝牙）",isOn:$d.options.cameraPresence).disabled(!d.online)
+                Spacer()
+                Text(d.presenceStatus).font(.callout).foregroundStyle(d.options.cameraPresence ? accent : .secondary)
+                Stepper("\(Int(d.options.presenceDelay))s",value:$d.options.presenceDelay,in:10...120,step:10)
+                    .fixedSize()
+            }
+            Divider().opacity(0.2)
             HStack {
                 Label(d.radar.state.rawValue,systemImage:"antenna.radiowaves.left.and.right").foregroundStyle(accent)
                 Text(d.radar.meters.map { String(format:"约 %.1f 米", $0) } ?? "—")

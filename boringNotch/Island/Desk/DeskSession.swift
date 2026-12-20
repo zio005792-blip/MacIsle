@@ -1,18 +1,32 @@
 import SwiftUI
 
 @MainActor final class DeskSession: ObservableObject {
+    enum CalibrationStage: Equatable {
+        case idle
+        case collectNext(Int)
+        case collectPrevious(Int)
+        case done(String)
+    }
+
     @Published var options = DeskOptions() {
         didSet {
             if oldValue.beacon != options.beacon || oldValue.radar != options.radar ||
                 oldValue.reference != options.reference || oldValue.awayDelay != options.awayDelay {
                 lockEnabled = false
                 radar = DeskRadar()
-                away = false
+                if !options.cameraPresence { away = false }
                 sent.removeAll()
+            }
+            if oldValue.cameraPresence != options.cameraPresence {
+                cameraAway = false
+                lastPersonSeen = now
+                presenceStatus = options.cameraPresence ? "摄像头感知中…" : "未开启"
+                if !options.cameraPresence && !options.radar { away = false }
             }
             if oldValue.seek != options.seek || oldValue.mirror != options.mirror ||
                 oldValue.flipVertical != options.flipVertical ||
-                oldValue.gestures != options.gestures || oldValue.douyinGestures != options.douyinGestures {
+                oldValue.gestures != options.gestures || oldValue.douyinGestures != options.douyinGestures ||
+                oldValue.cameraPresence != options.cameraPresence {
                 air = AirControl()
                 douyinEngine.reset()
                 syncAtomicFlags()
@@ -25,7 +39,7 @@ import SwiftUI
     }
     @Published var lights = [Glow]()
     @Published var radar = DeskRadar()
-    @Published var action = "请在设备页连接灯带"
+    @Published var action = "正在自动连接 ESP32-CAM"
     @Published var level: Double?
     @Published var diagnostics: UInt8?
     @Published var latency: Int?
@@ -49,6 +63,30 @@ import SwiftUI
     @Published var previewFPS: Double = 0
     @Published var usbError: String = ""
 
+    // Step 3: Gesture diagnostics recorder
+    @Published var telemetryLine = "待机"
+    @Published var recentEvents: [String] = []
+    @Published var isRecordingTrace = false
+    @Published var lastTraceSummary = ""
+    private var traceLines: [String] = []
+    private var traceStopAt = 0.0
+
+    // Step 4: In-app flip calibration
+    @Published var calibration: CalibrationStage = .idle {
+        didSet { syncAtomicFlags() }
+    }
+    @Published var isCustomFanModel = DeskFanModel.load().isCustom
+    private var calibrationSamples: [([Double], Double)] = []
+    private var lastCalibrationSampleAt = -100.0
+
+    // Step 5: Camera presence detection
+    @Published var presenceStatus = "未开启"
+    private var lastPersonSeen = 0.0
+    private var cameraAway = false
+
+    // Step 6: Island HUD feedback throttling
+    private var lastVolumeHUDAt = -100.0
+
     var previousBeat = 0.0
     var previousBeatCount: UInt64 = 0
     var smoothBeat = 0.0
@@ -56,7 +94,7 @@ import SwiftUI
     var smoothBands = [Double](repeating: 0, count: 5)
     var engine = LightEngine()
     var air = AirControl()
-    var douyinEngine = WirelessDouyinEngine(threshold: 0.44)
+    var douyinEngine = WirelessDouyinEngine(model: .load())
     var now: Double { ProcessInfo.processInfo.systemUptime }
     var away = false
     var paused = false
@@ -74,6 +112,7 @@ import SwiftUI
     nonisolated(unsafe) private var flipVerticalFlag = true
     nonisolated(unsafe) private var previewWantedFlag = false
     nonisolated(unsafe) private var detectWantedFlag = false
+    nonisolated(unsafe) private var presenceWantedFlag = false
     private var frameTimes: [Double] = []
     private var latestHand: (x: Double, y: Double, fist: Bool, stamp: Double)?
     private var renderedLights = [Glow](repeating: .black, count: 60)
@@ -86,19 +125,143 @@ import SwiftUI
             saved.radar = false
             options = saved
         }
+        isCustomFanModel = douyinEngine.model.isCustom
+        presenceStatus = options.cameraPresence ? "摄像头感知中…" : "未开启"
+        lastPersonSeen = now
         syncAtomicFlags()
         setupCallbacks()
     }
 
     private func syncAtomicFlags() {
-        let wantPreview = cameraPreviewOn
-        let wantDetect = cameraPreviewOn || options.gestures || (options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost)
+        let calibrating = isCalibrating
+        let wantPreview = cameraPreviewOn || calibrating
+        let wantDetect = cameraPreviewOn || calibrating || options.gestures ||
+            (options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost)
+        let wantPresence = options.cameraPresence
         flagsLock.lock()
         flipVerticalFlag = options.flipVertical
         previewWantedFlag = wantPreview
         detectWantedFlag = wantDetect
+        presenceWantedFlag = wantPresence
         flagsLock.unlock()
     }
+
+    var isCalibrating: Bool {
+        switch calibration {
+        case .collectNext, .collectPrevious: return true
+        default: return false
+        }
+    }
+
+    private func flashIsland(_ icon: String, _ text: String, duration: TimeInterval = 1.4) {
+        IslandUIState.shared.flash(.desk(icon: icon, text: text), duration: duration)
+    }
+
+    private func recordEvent(_ text: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        let line = "[\(fmt.string(from: Date()))] \(text)"
+        recentEvents.insert(line, at: 0)
+        if recentEvents.count > 8 { recentEvents.removeLast() }
+        if isRecordingTrace {
+            traceLines.append("{\"t\":\(String(format: "%.3f", now)),\"event\":\"\(text)\"}")
+        }
+    }
+
+    // MARK: - Diagnostics Recorder (Step 3)
+
+    func startRecordingTrace(seconds: Double = 10.0) {
+        traceLines.removeAll()
+        isRecordingTrace = true
+        traceStopAt = now + seconds
+        lastTraceSummary = "录制中（\(Int(seconds))s）…"
+        recordEvent("开始录制手势诊断日志")
+    }
+
+    private func finishRecordingTrace() {
+        isRecordingTrace = false
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("desk-gesture-trace.jsonl")
+        let body = traceLines.joined(separator: "\n") + "\n"
+        do {
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            lastTraceSummary = "已保存 \(traceLines.count) 条 → desk-gesture-trace.jsonl"
+        } catch {
+            lastTraceSummary = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - In-App Flip Calibration (Step 4)
+
+    func startCalibration() {
+        calibrationSamples.removeAll()
+        douyinEngine.reset()
+        cameraPreviewOn = true
+        calibration = .collectNext(0)
+        action = "校准：请做 5 次「翻掌下一个」"
+        flashIsland("hand.wave.fill", "开始翻掌校准", duration: 1.6)
+    }
+
+    func cancelCalibration() {
+        calibrationSamples.removeAll()
+        calibration = .idle
+        douyinEngine.reset()
+    }
+
+    func resetFanModel() {
+        DeskFanModel.resetToBundled()
+        douyinEngine.model = .bundled
+        isCustomFanModel = false
+        calibration = .done("已恢复默认翻掌模型")
+        recordEvent("恢复默认翻掌权重")
+        flashIsland("arrow.counterclockwise", "已恢复默认翻掌")
+    }
+
+    private func handleCalibrationFrame(_ m: PalmMotionSample, stamp: Double) {
+        guard stamp - lastCalibrationSampleAt >= 0.45 else { return }
+        guard let feat = douyinEngine.captureFanCycle(m, nowMs: stamp * 1000.0) else { return }
+        lastCalibrationSampleAt = stamp
+
+        switch calibration {
+        case .collectNext(let count):
+            calibrationSamples.append((feat, 1.0))
+            let nextCount = count + 1
+            recordEvent("校准下一个 \(nextCount)/5")
+            if nextCount >= 5 {
+                calibration = .collectPrevious(0)
+                action = "校准：请做 5 次「翻掌上一个」"
+                flashIsland("hand.thumbsup.fill", "下一个已完成，请翻上一个", duration: 1.6)
+            } else {
+                calibration = .collectNext(nextCount)
+                action = "校准下一个：\(nextCount)/5"
+            }
+        case .collectPrevious(let count):
+            calibrationSamples.append((feat, -1.0))
+            let nextCount = count + 1
+            recordEvent("校准上一个 \(nextCount)/5")
+            if nextCount >= 5 {
+                if let fitted = DeskFanModel.fit(samples: calibrationSamples) {
+                    fitted.save()
+                    douyinEngine.model = fitted
+                    isCustomFanModel = true
+                    calibration = .done("校准成功！已启用你的专属翻掌模型")
+                    action = "翻掌校准完成"
+                    recordEvent("翻掌模型拟合成功并已保存")
+                    flashIsland("checkmark.seal.fill", "翻掌校准完成", duration: 2.0)
+                } else {
+                    calibration = .done("样本不足，请重新校准")
+                    recordEvent("翻掌校准拟合失败")
+                }
+                calibrationSamples.removeAll()
+            } else {
+                calibration = .collectPrevious(nextCount)
+                action = "校准上一个：\(nextCount)/5"
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Callbacks
 
     private func setupCallbacks() {
         usb.onReply = { [weak self] data in
@@ -111,17 +274,22 @@ import SwiftUI
             self.flagsLock.lock()
             let wantPreview = self.previewWantedFlag
             let wantDetect = self.detectWantedFlag
+            let wantPresence = self.presenceWantedFlag
             let flipV = self.flipVerticalFlag
             self.flagsLock.unlock()
-            self.vision.process(jpeg: jpeg, wantPreview: wantPreview, detectHand: wantDetect, flipVertical: flipV)
+            self.vision.process(
+                jpeg: jpeg,
+                wantPreview: wantPreview,
+                detectHand: wantDetect,
+                detectPresence: wantPresence,
+                flipVertical: flipV
+            )
         }
         usb.onError = { [weak self] msg in
             Task { @MainActor [weak self] in
                 guard let self, self.live else { return }
                 self.usbError = msg
-                if !self.online {
-                    self.status = msg
-                }
+                if !self.online { self.status = msg }
             }
         }
         vision.onPreview = { [weak self] image, stamp in
@@ -130,46 +298,123 @@ import SwiftUI
                 self.frameTimes.append(stamp)
                 self.frameTimes.removeAll { stamp - $0 > 1.5 }
                 self.previewFPS = Double(self.frameTimes.count) / 1.5
-                if self.cameraPreviewOn {
+                if self.cameraPreviewOn || self.isCalibrating {
                     self.previewImage = image
                 } else if self.previewImage != nil {
                     self.previewImage = nil
                 }
             }
         }
+        vision.onPresence = { [weak self] detected, stamp in
+            Task { @MainActor [weak self] in
+                self?.handleCameraPresence(detected: detected, stamp: stamp)
+            }
+        }
         vision.onPose = { [weak self] pose in
             Task { @MainActor [weak self] in
-                guard let self, self.live else { return }
-                if self.cameraPreviewOn {
-                    self.previewLandmarks = pose.landmarks
-                    self.previewPalm = pose.palm
-                    self.previewFist = pose.isFist
-                } else if !self.previewLandmarks.isEmpty {
-                    self.previewLandmarks = []
-                    self.previewPalm = nil
-                }
-                if let palm = pose.palm {
-                    self.latestHand = (x: palm.x, y: palm.y, fist: pose.isFist, stamp: self.now)
-                }
-                // Feed 挥掌's original WirelessGestureEngine at exact camera frame cadence
-                if self.online && !self.away && self.options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost {
-                    if let dir = self.douyinEngine.update(motion: pose.motion, timeSeconds: pose.timestamp) {
-                        let res = WirelessDouyinEngine.sendKey(dir)
-                        self.paused = false
-                        self.action = res.ok
-                            ? (dir == .next ? "抖音 · 下一个视频" : "抖音 · 上一个视频")
-                            : "抖音按键被拦截：\(res.error ?? "请授权辅助功能")"
-                        self.engine.direction = dir == .next ? 1 : -1
-                        self.engine.meteor = self.now
-                    }
-                    self.handStatus = self.douyinEngine.stateLabel
-                }
+                self?.handlePose(pose)
             }
         }
     }
 
+    private func handleCameraPresence(detected: Bool, stamp: Double) {
+        guard live, online, options.cameraPresence else { return }
+        if detected {
+            lastPersonSeen = stamp
+            presenceStatus = "桌前有人"
+            if cameraAway {
+                cameraAway = false
+                if !options.radar || radar.state != .away {
+                    away = false
+                    action = "摄像头：欢迎回来"
+                    engine.direction = 1
+                    engine.meteor = now
+                    recordEvent("摄像头离席感知：欢迎回来")
+                    flashIsland("person.fill.checkmark", "欢迎回来", duration: 1.8)
+                }
+            }
+        } else {
+            let absent = stamp - lastPersonSeen
+            let remaining = max(0, options.presenceDelay - absent)
+            if remaining > 0 {
+                presenceStatus = "未见人 · \(Int(ceil(remaining)))s 后熄灯"
+            } else if !cameraAway {
+                cameraAway = true
+                away = true
+                action = "摄像头：离席熄灯"
+                engine.collapse = now
+                recordEvent("摄像头离席感知：已熄灯")
+                flashIsland("moon.zzz.fill", "离席 · 熄灯", duration: 1.8)
+            } else {
+                presenceStatus = "已离席 · 熄灯"
+            }
+        }
+    }
+
+    private func handlePose(_ pose: HandPoseResult) {
+        guard live else { return }
+        if cameraPreviewOn || isCalibrating {
+            previewLandmarks = pose.landmarks
+            previewPalm = pose.palm
+            previewFist = pose.isFist
+        } else if !previewLandmarks.isEmpty {
+            previewLandmarks = []
+            previewPalm = nil
+        }
+
+        if let m = pose.motion {
+            telemetryLine = String(
+                format: "x=%.2f y=%.2f s=%.2f fist=%.2f fan=%.2f",
+                m.x, m.y, m.scale, m.fistRatio, douyinEngine.lastFanScore
+            )
+            if isRecordingTrace {
+                traceLines.append(String(
+                    format: "{\"t\":%.3f,\"x\":%.3f,\"y\":%.3f,\"s\":%.3f,\"fist\":%@,\"ratio\":%.2f,\"fanA\":%.3f,\"open\":%@}",
+                    pose.timestamp, m.x, m.y, m.scale, pose.isFist ? "true" : "false",
+                    m.fistRatio, m.fanA, m.openPalm ? "true" : "false"
+                ))
+            }
+        } else {
+            telemetryLine = "未检测到手"
+        }
+
+        if let palm = pose.palm {
+            latestHand = (x: palm.x, y: palm.y, fist: pose.isFist, stamp: now)
+        }
+
+        // Calibration intercepts fan cycles before normal Douyin dispatch
+        if isCalibrating {
+            if let m = pose.motion {
+                handleCalibrationFrame(m, stamp: pose.timestamp)
+            }
+            return
+        }
+
+        if online && !away && options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost {
+            if let dir = douyinEngine.update(motion: pose.motion, timeSeconds: pose.timestamp) {
+                let res = WirelessDouyinEngine.sendKey(dir)
+                paused = false
+                if res.ok {
+                    let label = dir == .next ? "抖音 · 下一个" : "抖音 · 上一个"
+                    action = label
+                    recordEvent("\(label) (fan=\(String(format: "%.2f", douyinEngine.lastFanScore)))")
+                    flashIsland(dir == .next ? "arrow.down.circle.fill" : "arrow.up.circle.fill", label)
+                } else {
+                    let msg = "按键被拦截：\(res.error ?? "请授权辅助功能")"
+                    action = msg
+                    recordEvent(msg)
+                    flashIsland("exclamationmark.triangle.fill", "需辅助功能权限", duration: 2.0)
+                }
+                engine.direction = dir == .next ? 1 : -1
+                engine.meteor = now
+            }
+            handStatus = douyinEngine.stateLabel
+        }
+    }
+
     private var needsVideoStream: Bool {
-        online && (cameraPreviewOn || options.gestures || (options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost))
+        online && (cameraPreviewOn || isCalibrating || options.gestures || options.cameraPresence ||
+            (options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost))
     }
 
     func start() {
@@ -192,6 +437,7 @@ import SwiftUI
         usb.stop()
         live = false
         cameraPreviewOn = false
+        calibration = .idle
         if options.gestures { options.gestures = false }
         if options.radar { options.radar = false }
         lockEnabled = false
@@ -218,6 +464,8 @@ import SwiftUI
         douyinEngine.reset()
         radar = DeskRadar()
         away = false
+        cameraAway = false
+        lastPersonSeen = now
         paused = false
         ack = -100
         sent.removeAll()
@@ -277,6 +525,8 @@ import SwiftUI
         if radar.sample(db, time: t, reference: options.reference, delay: options.awayDelay) {
             away = true
             action = "离开 · 熄灯"
+            recordEvent("BLE 雷达：离开熄灯")
+            flashIsland("moon.zzz.fill", "离开 · 熄灯", duration: 1.8)
             if live && lockEnabled && AXIsProcessTrusted() && dIdleEnough() {
                 lockEnabled = false
                 for down in [true, false] {
@@ -290,18 +540,28 @@ import SwiftUI
             }
             lockEnabled = false
         }
-        if radar.state == .near && away { away = false; action = "欢迎回来" }
+        if radar.state == .near && away {
+            away = false
+            action = "欢迎回来"
+            recordEvent("BLE 雷达：欢迎回来")
+            flashIsland("person.fill.checkmark", "欢迎回来", duration: 1.8)
+        }
     }
 
     func perform(_ command: HandCommand, douyinMode: Bool = false) {
-        guard live, online, (options.gestures || douyinMode), !away else { return }
+        guard live, online, (options.gestures || douyinMode), !away, !isCalibrating else { return }
         let t = now
         switch command {
         case .move(let v):
             level = v
-            action = (douyinMode || !options.seek ? "音量 " : "进度 ") + "\(Int(v * 100))%"
+            let label = (douyinMode || !options.seek ? "音量 " : "进度 ") + "\(Int(v * 100))%"
+            action = label
             engine.position = v
             engine.handTime = t
+            if t - lastVolumeHUDAt > 0.35 {
+                lastVolumeHUDAt = t
+                flashIsland(douyinMode || !options.seek ? "speaker.wave.2.fill" : "slider.horizontal.3", label, duration: 1.0)
+            }
             guard t - lastAction > (options.seek && !douyinMode ? 0.18 : 0.07) else { return }
             lastAction = t
             let player = MusicManager.shared
@@ -316,9 +576,11 @@ import SwiftUI
                 VolumeManager.shared.setAbsolute(Float(v))
             }
         case .skip(let dir):
-            // In Douyin foreground, vertical wave/fan switches videos; ignore horizontal skip so background music isn't touched.
             guard !douyinMode else { return }
-            action = dir > 0 ? "下一首" : "上一首"
+            let label = dir > 0 ? "下一首" : "上一首"
+            action = label
+            recordEvent("音乐 · \(label)")
+            flashIsland(dir > 0 ? "forward.fill" : "backward.fill", label)
             engine.direction = dir
             engine.meteor = t
             paused = false
@@ -327,30 +589,30 @@ import SwiftUI
             }
         case .pause:
             if douyinMode {
-                // Toggle Douyin video play/pause via Spacebar!
                 let res = WirelessDouyinEngine.sendKey(.playPause)
                 paused.toggle()
-                if paused {
-                    engine.collapse = t
-                } else {
-                    engine.direction = 1
-                    engine.meteor = t
-                }
-                action = res.ok
-                    ? (paused ? "握拳 · 抖音已暂停" : "握拳 · 抖音继续播放")
-                    : "抖音暂停/继续被拦截：\(res.error ?? "请授权自动化权限")"
+                if paused { engine.collapse = t }
+                else { engine.direction = 1; engine.meteor = t }
+                let label = paused ? "抖音已暂停" : "抖音继续播放"
+                action = res.ok ? "握拳 · \(label)" : "抖音暂停/继续被拦截：\(res.error ?? "请授权权限")"
+                recordEvent(action)
+                flashIsland(paused ? "pause.fill" : "play.fill", label)
             } else {
                 let player = MusicManager.shared
                 if player.isPlaying {
                     paused = true
                     engine.collapse = t
                     action = "握拳 · 已暂停"
+                    recordEvent(action)
+                    flashIsland("pause.fill", "已暂停")
                     player.pause()
                 } else {
                     paused = false
                     engine.direction = 1
                     engine.meteor = t
                     action = "握拳 · 继续播放"
+                    recordEvent(action)
+                    flashIsland("play.fill", "继续播放")
                     player.play()
                 }
             }
@@ -359,6 +621,9 @@ import SwiftUI
 
     func tick() {
         let t = now
+        if isRecordingTrace && t >= traceStopAt {
+            finishRecordingTrace()
+        }
         let player = MusicManager.shared
         let playing = player.isPlaying
         let sample = MusicAudioAnalyzer.shared.sample(isPlaying: playing)
@@ -389,13 +654,10 @@ import SwiftUI
         if status != message { status = message }
         if !online && (lockEnabled || radar.filtered != nil) { lockEnabled = false; radar = DeskRadar() }
 
-        // Unified gesture routing:
-        // - In Douyin foreground: vertical wave/fan switches videos (in onPose) + AirControl handles fist Play/Pause & horizontal volume!
-        // - Outside Douyin: AirControl handles horizontal volume/seek, horizontal flick skip track, and fist Play/Pause toggle!
         syncAtomicFlags()
         let camReady = diagnostics.map { $0 & 1 != 0 } ?? true
         let douyinActive = options.douyinGestures && WirelessDouyinEngine.isDouyinFrontmost
-        if online && !away && camReady && (douyinActive || options.gestures) {
+        if !isCalibrating && online && !away && camReady && (douyinActive || options.gestures) {
             if !douyinActive { douyinEngine.reset() }
             if let hand = latestHand, t - hand.stamp < 0.25 {
                 let x = options.mirror ? 1.0 - hand.x : hand.x
@@ -413,7 +675,7 @@ import SwiftUI
             } else if t - engine.handTime > 0.7 && !douyinActive {
                 handStatus = "等待手掌"
             }
-        } else {
+        } else if !isCalibrating {
             air = AirControl()
             douyinEngine.reset()
             handStatus = cameraPreviewOn ? "仅预览画面" : "手势待机"
@@ -450,7 +712,6 @@ import SwiftUI
         engine.dark = paused || away || !power
         let activeBands = valid ? smoothBands : []
         let targetFrame = engine.render(options, time: t, album: album, beat: smoothBeat, bands: activeBands)
-        // Velvet-smooth per-pixel glide at 50 FPS (zero harsh jumps or eye-straining strobing)
         for i in 0..<60 {
             let cur = renderedLights[i]
             let dst = targetFrame[i]
@@ -470,8 +731,6 @@ import SwiftUI
             lights = []
         }
 
-        // Share UART bandwidth cleanly: 50 FPS LED when idle, ~12 FPS LED while streaming camera video
-        // so ESP32-CAM achieves maximum ~14 FPS for crisp gesture tracking.
         let videoOn = needsVideoStream
         if !videoOn || uiTickCounter % 4 == 0 {
             sequence &+= 1

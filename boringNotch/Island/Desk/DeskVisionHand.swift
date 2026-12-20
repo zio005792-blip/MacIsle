@@ -5,15 +5,16 @@ import ImageIO
 import Vision
 
 struct PalmMotionSample: Sendable {
-    let x: Double          // Normalized x * aspect (image-height units, matching 挥掌 vision.py)
-    let y: Double          // Normalized top-left y (0...1)
-    let scale: Double      // max(dist(indexMCP, littleMCP), dist(wrist, avgMCP))
-    let extensionY: Double // my - wy
-    let fanA: Double       // wy - median(tipY)
-    let fanFX: Double      // (median(tipX) - wx) * aspect
-    let fanArea: Double    // aspect * ((ix - wx)*(ly - wy) - (lx - wx)*(iy - wy))
+    let x: Double
+    let y: Double
+    let scale: Double
+    let extensionY: Double
+    let fanA: Double
+    let fanFX: Double
+    let fanArea: Double
     let hasFan: Bool
     let openPalm: Bool
+    let fistRatio: Double
 }
 
 struct HandPoseResult: Sendable {
@@ -24,19 +25,162 @@ struct HandPoseResult: Sendable {
     let timestamp: Double
 }
 
-/// Fast non-blocking JPEG decoder + asynchronous Apple Vision hand recognizer.
-/// Produces exact `挥掌` `vision.py` + `fan.py` geometry for both wrist-fan and translation gestures.
+/// Persisted 28-dim linear classifier weights matching `挥掌` `FanProfile` (`wireless-fan-v1.npy`).
+struct DeskFanModel: Codable, Sendable {
+    let mean: [Double]
+    let spread: [Double]
+    let weights: [Double]
+    let isCustom: Bool
+
+    static let defaultsKey = "desk.fan.v1"
+
+    /// Default weights imported from user's personally calibrated `wireless-fan-v1.npy` (Dec 13).
+    static let bundled = DeskFanModel(
+        mean: [
+            0.9784373, 0.54867363, 0.46115183, 0.33311196, 2.0961502, -0.11945646, 1.9803224,
+            0.7602788, -0.16747579, 0.64988925, 8.3310403, -0.56007932, -0.160805, 0.13449881,
+            0.4285605, 0.12432432, 1.6259363, -0.010558681, -0.40253189, -0.10666878, 0.13964168,
+            0.12432432, 1.3924116, 0.11463845, -0.2457823, 0.036136544, 0.18279149, 0.12432432
+        ],
+        spread: [
+            0.061472324, 0.40032815, 0.24530032, 0.13719117, 0.27198842, 0.48180559, 0.70268787,
+            0.43351405, 0.48074924, 0.39964413, 16.960411, 1.3520257, 1.0150156, 1.00945,
+            0.39656089, 0.60133628, 4.904967, 1.327282, 1.1318975, 0.39254961, 0.20037768,
+            0.60133628, 3.6394055, 1.6704688, 1.1556956, 0.37133505, 0.15430866, 0.60133628
+        ],
+        weights: [
+            0.055708515, -0.15223739, 0.17034582, 0.084720187, -0.051893052, -0.0093540538, 0.034741316,
+            0.070186828, -0.012120905, 0.10502431, -0.10907993, 0.14688231, -0.076409737, -0.11411842,
+            -0.090768257, 0.064649713, -0.034153716, 0.061558211, 0.00064815777, -0.085879209, 0.090337317,
+            0.064649713, -0.063001006, -0.019802765, -0.11633198, -0.10648769, 0.10405825, 0.064649713
+        ],
+        isCustom: false
+    )
+
+    static func load() -> DeskFanModel {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let model = try? JSONDecoder().decode(DeskFanModel.self, from: data),
+              model.mean.count == 28, model.spread.count == 28, model.weights.count == 28 else {
+            return .bundled
+        }
+        return model
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    static func resetToBundled() {
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
+    }
+
+    func score(_ f: [Double]) -> Double {
+        guard f.count == 28 else { return 0 }
+        var total = 0.0
+        for k in 0..<28 {
+            let z = max(-3.0, min(3.0, (f[k] - mean[k]) / max(1e-6, spread[k])))
+            total += z * weights[k]
+        }
+        return total
+    }
+
+    /// Exact pure-Swift port of `fan.py` `FanProfile.fit`: ridge regression `(A^T A + 15 I) w = A^T y`.
+    static func fit(samples: [([Double], Double)]) -> DeskFanModel? {
+        let valid = samples.filter { $0.0.count == 28 }
+        let posCount = valid.filter { $0.1 > 0 }.count
+        let negCount = valid.filter { $0.1 < 0 }.count
+        guard posCount >= 5, negCount >= 5 else { return nil }
+
+        let n = valid.count
+        let d = 28
+        var mean = [Double](repeating: 0, count: d)
+        for (f, _) in valid {
+            for j in 0..<d { mean[j] += f[j] }
+        }
+        for j in 0..<d { mean[j] /= Double(n) }
+
+        var spread = [Double](repeating: 0, count: d)
+        for (f, _) in valid {
+            for j in 0..<d {
+                let diff = f[j] - mean[j]
+                spread[j] += diff * diff
+            }
+        }
+        for j in 0..<d { spread[j] = sqrt(spread[j] / Double(n)) + 0.01 }
+
+        // Build normalized & clipped design matrix A (n x d)
+        var A = Array(repeating: [Double](repeating: 0, count: d), count: n)
+        for i in 0..<n {
+            for j in 0..<d {
+                A[i][j] = max(-3.0, min(3.0, (valid[i].0[j] - mean[j]) / spread[j]))
+            }
+        }
+
+        // Normal equations: M = A^T A + 15 I, rhs = A^T y
+        var M = Array(repeating: [Double](repeating: 0, count: d), count: d)
+        var rhs = [Double](repeating: 0, count: d)
+        for j in 0..<d {
+            M[j][j] = 15.0
+            for i in 0..<n {
+                rhs[j] += A[i][j] * valid[i].1
+                for k in j..<d {
+                    M[j][k] += A[i][j] * A[i][k]
+                }
+            }
+            for k in j..<d { M[k][j] = M[j][k] }
+        }
+
+        guard let w = solveLinearSystem(M, rhs) else { return nil }
+        return DeskFanModel(mean: mean, spread: spread, weights: w, isCustom: true)
+    }
+
+    private static func solveLinearSystem(_ matrix: [[Double]], _ b: [Double]) -> [Double]? {
+        let n = b.count
+        var a = matrix
+        var rhs = b
+        for col in 0..<n {
+            var pivot = col
+            for row in (col + 1)..<n {
+                if abs(a[row][col]) > abs(a[pivot][col]) { pivot = row }
+            }
+            guard abs(a[pivot][col]) > 1e-10 else { return nil }
+            if pivot != col {
+                a.swapAt(col, pivot)
+                rhs.swapAt(col, pivot)
+            }
+            let div = a[col][col]
+            for j in col..<n { a[col][j] /= div }
+            rhs[col] /= div
+            for row in 0..<n where row != col {
+                let factor = a[row][col]
+                if abs(factor) > 1e-12 {
+                    for j in col..<n { a[row][j] -= factor * a[col][j] }
+                    rhs[row] -= factor * rhs[col]
+                }
+            }
+        }
+        return rhs
+    }
+}
+
+/// Fast non-blocking JPEG decoder + asynchronous Apple Vision hand & presence recognizer.
 final class DeskVisionHand: @unchecked Sendable {
     private let decodeQueue = DispatchQueue(label: "MacIsle.DeskJPEGDecode", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "MacIsle.DeskVisionHand", qos: .userInitiated)
+    private let presenceQueue = DispatchQueue(label: "MacIsle.DeskPresence", qos: .utility)
     private let busyLock = NSLock()
     private var visionBusy = false
+    private var presenceBusy = false
+    private var lastPresenceCheck = 0.0
     private var lastFist = false
 
     var onPreview: ((NSImage, Double) -> Void)?
     var onPose: ((HandPoseResult) -> Void)?
+    var onPresence: ((Bool, Double) -> Void)?
 
-    func process(jpeg: Data, wantPreview: Bool, detectHand: Bool, flipVertical: Bool) {
+    func process(jpeg: Data, wantPreview: Bool, detectHand: Bool, detectPresence: Bool, flipVertical: Bool) {
         decodeQueue.async { [weak self] in
             guard let self else { return }
             guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
@@ -48,25 +192,62 @@ final class DeskVisionHand: @unchecked Sendable {
                 self.onPreview?(nsImage, now)
             }
 
-            guard detectHand else { return }
-
-            self.busyLock.lock()
-            if self.visionBusy {
+            if detectHand {
+                self.busyLock.lock()
+                let canRun = !self.visionBusy
+                if canRun { self.visionBusy = true }
                 self.busyLock.unlock()
-                return
-            }
-            self.visionBusy = true
-            self.busyLock.unlock()
 
-            self.visionQueue.async { [weak self] in
-                guard let self else { return }
-                defer {
-                    self.busyLock.lock()
-                    self.visionBusy = false
-                    self.busyLock.unlock()
+                if canRun {
+                    self.visionQueue.async { [weak self] in
+                        guard let self else { return }
+                        defer {
+                            self.busyLock.lock()
+                            self.visionBusy = false
+                            self.busyLock.unlock()
+                        }
+                        self.runVision(cgImage: cgImage, flipVertical: flipVertical, timestamp: now)
+                    }
                 }
-                self.runVision(cgImage: cgImage, flipVertical: flipVertical, timestamp: now)
             }
+
+            // Lazy camera presence check every ~1.8s (zero impact on hand tracking or LEDs)
+            if detectPresence {
+                self.busyLock.lock()
+                let canCheck = !self.presenceBusy && (now - self.lastPresenceCheck >= 1.8)
+                if canCheck {
+                    self.presenceBusy = true
+                    self.lastPresenceCheck = now
+                }
+                self.busyLock.unlock()
+
+                if canCheck {
+                    self.presenceQueue.async { [weak self] in
+                        guard let self else { return }
+                        defer {
+                            self.busyLock.lock()
+                            self.presenceBusy = false
+                            self.busyLock.unlock()
+                        }
+                        self.runPresence(cgImage: cgImage, flipVertical: flipVertical, timestamp: now)
+                    }
+                }
+            }
+        }
+    }
+
+    private func runPresence(cgImage: CGImage, flipVertical: Bool, timestamp: Double) {
+        let orientation: CGImagePropertyOrientation = flipVertical ? .downMirrored : .up
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let bodyReq = VNDetectHumanRectanglesRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        do {
+            try handler.perform([faceReq, bodyReq])
+            let hasFace = !(faceReq.results?.isEmpty ?? true)
+            let hasBody = !(bodyReq.results?.isEmpty ?? true)
+            onPresence?(hasFace || hasBody, timestamp)
+        } catch {
+            // Keep prior state on transient Vision error
         }
     }
 
@@ -151,21 +332,21 @@ final class DeskVisionHand: @unchecked Sendable {
                 }
             }
 
-            // Strict tight-fist check to eliminate false pause triggers during waves/tilts:
-            // Require >= 3 visible fingertips, ZERO extended fingers, and tight curl (avgTip/scale < 1.05).
-            // Never stick `fist = true` when fingers are blurred or missing.
+            var ratio = 2.0
             if scale > 0.03 && tipDists.count >= 3 && extendedCount == 0 {
                 let avgTip = tipDists.reduce(0, +) / Double(tipDists.count)
-                let ratio = avgTip / scale
+                ratio = avgTip / scale
                 if ratio < 1.05 { fist = true }
                 else if ratio > 1.20 { fist = false }
             } else {
+                if scale > 0.03 && !tipDists.isEmpty {
+                    ratio = (tipDists.reduce(0, +) / Double(tipDists.count)) / scale
+                }
                 fist = false
             }
             lastFist = fist
             let openPalm = !fist && (extendedCount >= 1 || tipDists.count < 3)
 
-            // Exact 挥掌 fan.py geometry(points, aspect)
             var fanA = 0.0, fanFX = 0.0, fanArea = 0.0
             var hasFan = false
             if tips.count >= 2, let ix = iMCP?.x, let iy = iMCP?.y, let lx = lMCP?.x, let ly = lMCP?.y {
@@ -187,7 +368,8 @@ final class DeskVisionHand: @unchecked Sendable {
                     fanFX: fanFX,
                     fanArea: fanArea,
                     hasFan: hasFan,
-                    openPalm: openPalm
+                    openPalm: openPalm,
+                    fistRatio: ratio
                 )
             }
         }
@@ -202,30 +384,10 @@ final class DeskVisionHand: @unchecked Sendable {
     }
 }
 
-/// 1:1 Swift port of `挥掌` `fan.py` (`FanCycles` + `features` + `usable` + user's calibrated `wireless-fan-v1.npy`)
-/// combined with scale-normalized vertical translation swipes.
+/// 1:1 Swift port of `挥掌` `fan.py` (`FanCycles` + `features` + `usable` + `DeskFanModel`)
+/// with in-app calibration support and recoil-suppressed vertical palm swipes.
 final class WirelessDouyinEngine {
     enum Direction { case next, previous, playPause }
-
-    // User's personally calibrated `wireless-fan-v1.npy` (Dec 13, 3x28 float64 weights)
-    private static let fanMean: [Double] = [
-        0.9784373, 0.54867363, 0.46115183, 0.33311196, 2.0961502, -0.11945646, 1.9803224,
-        0.7602788, -0.16747579, 0.64988925, 8.3310403, -0.56007932, -0.160805, 0.13449881,
-        0.4285605, 0.12432432, 1.6259363, -0.010558681, -0.40253189, -0.10666878, 0.13964168,
-        0.12432432, 1.3924116, 0.11463845, -0.2457823, 0.036136544, 0.18279149, 0.12432432
-    ]
-    private static let fanSpread: [Double] = [
-        0.061472324, 0.40032815, 0.24530032, 0.13719117, 0.27198842, 0.48180559, 0.70268787,
-        0.43351405, 0.48074924, 0.39964413, 16.960411, 1.3520257, 1.0150156, 1.00945,
-        0.39656089, 0.60133628, 4.904967, 1.327282, 1.1318975, 0.39254961, 0.20037768,
-        0.60133628, 3.6394055, 1.6704688, 1.1556956, 0.37133505, 0.15430866, 0.60133628
-    ]
-    private static let fanWeights: [Double] = [
-        0.055708515, -0.15223739, 0.17034582, 0.084720187, -0.051893052, -0.0093540538, 0.034741316,
-        0.070186828, -0.012120905, 0.10502431, -0.10907993, 0.14688231, -0.076409737, -0.11411842,
-        -0.090768257, 0.064649713, -0.034153716, 0.061558211, 0.00064815777, -0.085879209, 0.090337317,
-        0.064649713, -0.063001006, -0.019802765, -0.11633198, -0.10648769, 0.10405825, 0.064649713
-    ]
 
     private struct FanFrame {
         let t: Double // ms
@@ -246,15 +408,19 @@ final class WirelessDouyinEngine {
         let scale: Double
     }
 
+    var model: DeskFanModel
     private var fanBuf: [FanFrame] = []
     private var history: [TransSample] = []
     private var lastSeen = -100.0
     private var cooldownUntil = -100.0
     private var recoilBlockDir: Direction?
     private var recoilBlockUntil = -100.0
+    private(set) var lastFanScore: Double = 0
     private(set) var stateLabel = "抖音前台 · 等待手掌"
 
-    init(threshold: Double = 0.44) {}
+    init(model: DeskFanModel = .load()) {
+        self.model = model
+    }
 
     static var isDouyinFrontmost: Bool {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.bytedance.douyin.desktop"
@@ -267,9 +433,8 @@ final class WirelessDouyinEngine {
         stateLabel = "抖音前台 · 等待手掌"
     }
 
-    // MARK: - Exact 挥掌 fan.py (FanCycles + features + usable + FanProfile.predict)
-
-    private func feedFan(_ m: PalmMotionSample, nowMs t: Double) -> Direction? {
+    /// Feed a frame and return a completed 28-dim usable fan feature vector (used by both live inference and calibration).
+    func captureFanCycle(_ m: PalmMotionSample, nowMs t: Double) -> [Double]? {
         if let last = fanBuf.last, (t - last.t > 440 || t <= last.t) {
             fanBuf.removeAll()
         }
@@ -303,11 +468,13 @@ final class WirelessDouyinEngine {
 
         let feat = Self.extractFanFeatures(slice, splitIdx: j - i)
         guard Self.fanUsable(feat) else { return nil }
-        var score = 0.0
-        for k in 0..<28 {
-            let z = max(-3.0, min(3.0, (feat[k] - Self.fanMean[k]) / Self.fanSpread[k]))
-            score += z * Self.fanWeights[k]
-        }
+        return feat
+    }
+
+    private func feedFan(_ m: PalmMotionSample, nowMs t: Double) -> Direction? {
+        guard let feat = captureFanCycle(m, nowMs: t) else { return nil }
+        let score = model.score(feat)
+        lastFanScore = score
         if score > 0.16 { return .next }
         if score < -0.16 { return .previous }
         return nil
@@ -426,8 +593,6 @@ final class WirelessDouyinEngine {
         return opened >= 0.70 && reach > 1.15 && (reach - low) > 0.85 && sweep > 0.9 && dx < 2.0 && dy < 1.5
     }
 
-    // MARK: - Combined update (FanProfile + Vertical Palm Translation)
-
     func update(motion: PalmMotionSample?, timeSeconds t: Double) -> Direction? {
         guard let m = motion, m.scale >= 0.035, m.scale <= 0.95 else {
             if t - lastSeen > 0.45 { history.removeAll() }
@@ -435,7 +600,6 @@ final class WirelessDouyinEngine {
             return nil
         }
 
-        // 1. Check user's calibrated 挥掌 FanProfile (翻掌/甩腕) first!
         if let fanDir = feedFan(m, nowMs: t * 1000.0), t >= cooldownUntil {
             if fanDir == recoilBlockDir && t < recoilBlockUntil {
                 return nil
@@ -448,7 +612,6 @@ final class WirelessDouyinEngine {
             return fanDir
         }
 
-        // 2. Also support direct up/down palm translation swipes
         if t - lastSeen > 0.45 || !m.openPalm {
             history.removeAll()
             lastSeen = t
@@ -483,7 +646,6 @@ final class WirelessDouyinEngine {
             let avgScale = (current.scale + start.scale) * 0.5
             let minTravel = max(0.06, 0.38 * avgScale)
 
-            // Require brisk intentional speed (>= 0.48/s) so slowly relaxing hand back down never triggers
             if abs(dy) >= minTravel &&
                abs(dy) / dt >= 0.48 &&
                abs(dy) >= abs(dx) * 0.45 &&
@@ -505,12 +667,10 @@ final class WirelessDouyinEngine {
         guard isDouyinFrontmost else { return (false, "抖音不在前台") }
         let keyCode: Int
         switch direction {
-        case .next: keyCode = 125      // Down arrow
-        case .previous: keyCode = 126  // Up arrow
-        case .playPause: keyCode = 49  // Spacebar (pause / resume Douyin video)
+        case .next: keyCode = 125
+        case .previous: keyCode = 126
+        case .playPause: keyCode = 49
         }
-        // Inside App Sandbox, CGEvent.post is silently dropped by macOS even when AXIsProcessTrusted() is true.
-        // Always deliver via System Events AppleScript first (authorized by temporary-exception.apple-events).
         let src = "tell application \"System Events\" to key code \(keyCode)"
         var err: NSDictionary?
         if let script = NSAppleScript(source: src) {
