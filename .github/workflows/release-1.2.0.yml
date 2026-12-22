@@ -27,8 +27,10 @@ jobs:
           codesign --force --sign - --timestamp=none --preserve-metadata=entitlements "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           file "$APP/Contents/MacOS/MacIsle"
-          lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/MacIsle"
-          lipo -verify_arch arm64 x86_64 "$APP/Contents/Frameworks/MediaRemoteAdapter.framework/Versions/A/MediaRemoteAdapter"
+          lipo "$APP/Contents/MacOS/MacIsle" -verify_arch arm64 x86_64
+          lipo "$APP/Contents/Frameworks/MediaRemoteAdapter.framework/Versions/A/MediaRemoteAdapter" -verify_arch arm64 x86_64
+          lipo "$APP/Contents/XPCServices/BoringNotchXPCHelper.xpc/Contents/MacOS/BoringNotchXPCHelper" -verify_arch arm64 x86_64
+          lipo "$APP/Contents/Frameworks/Lottie.framework/Versions/Current/Lottie" -verify_arch arm64 x86_64
           mkdir -p dist
           ditto -c -k --keepParent "$APP" dist/MacIsle-1.2.0.zip
           STAGE="$(mktemp -d)"
