@@ -1,0 +1,45 @@
+name: Build MacIsle 1.2.0
+on:
+  push:
+    branches: [release/1.2.0]
+    paths: ['.github/workflows/release-1.2.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f4650bbccc4a77c89602f1db4166a8f6fac7b833
+          persist-credentials: false
+      - name: Build and verify MacIsle 1.2.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project boringNotch.xcodeproj -scheme boringNotch -configuration Release -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO clean build > /tmp/macisle-build.log 2>&1 || { tail -n 120 /tmp/macisle-build.log; exit 1; }
+          APP=build/dd/Build/Products/Release/MacIsle.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = 1.2.0
+          codesign --force --sign - --timestamp=none "$APP/Contents/Frameworks/MediaRemoteAdapter.framework/Versions/A"
+          codesign --force --sign - --timestamp=none --preserve-metadata=entitlements "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          file "$APP/Contents/MacOS/MacIsle"
+          mkdir -p dist
+          ditto -c -k --keepParent "$APP" dist/MacIsle-1.2.0.zip
+          STAGE="$(mktemp -d)"
+          ditto "$APP" "$STAGE/MacIsle.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -quiet -volname 'MacIsle 1.2.0' -srcfolder "$STAGE" -ov -format UDZO dist/MacIsle-1.2.0.dmg
+          hdiutil verify dist/MacIsle-1.2.0.dmg
+          unzip -tq dist/MacIsle-1.2.0.zip
+          (cd dist && shasum -a 256 MacIsle-1.2.0.* > SHA256SUMS.txt)
+      - name: Store verified build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: MacIsle-1.2.0
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
