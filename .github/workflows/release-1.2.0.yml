@@ -20,13 +20,15 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          xcodebuild -project boringNotch.xcodeproj -scheme boringNotch -configuration Release -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO clean build > /tmp/macisle-build.log 2>&1 || { tail -n 120 /tmp/macisle-build.log; exit 1; }
+          xcodebuild -project boringNotch.xcodeproj -scheme boringNotch -configuration Release -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO clean build > /tmp/macisle-build.log 2>&1 || { tail -n 120 /tmp/macisle-build.log; exit 1; }
           APP=build/dd/Build/Products/Release/MacIsle.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = 1.2.0
           codesign --force --sign - --timestamp=none "$APP/Contents/Frameworks/MediaRemoteAdapter.framework/Versions/A"
           codesign --force --sign - --timestamp=none --preserve-metadata=entitlements "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           file "$APP/Contents/MacOS/MacIsle"
+          lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/MacIsle"
+          lipo -verify_arch arm64 x86_64 "$APP/Contents/Frameworks/MediaRemoteAdapter.framework/Versions/A/MediaRemoteAdapter"
           mkdir -p dist
           ditto -c -k --keepParent "$APP" dist/MacIsle-1.2.0.zip
           STAGE="$(mktemp -d)"
