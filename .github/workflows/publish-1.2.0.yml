@@ -1,0 +1,40 @@
+name: Publish verified MacIsle 1.2.0
+on:
+  push:
+    branches: [release/1.2.0]
+    paths: ['.github/workflows/publish-1.2.0.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact source and download verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/51167209941 --jq .conclusion)" = success
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/51167209941 --jq .head_sha)" = f964d4e7bc1bc5f49fb4d9b947a14c630f927574
+          test "$(gh api repos/$GITHUB_REPOSITORY/git/ref/tags/v1.2.0 --jq .object.sha)" = 007446b5e7b7cc894b8a2e90184a178f55709cc6
+          test "$(gh api repos/$GITHUB_REPOSITORY/git/tags/007446b5e7b7cc894b8a2e90184a178f55709cc6 --jq .object.sha)" = f4650bbccc4a77c89602f1db4166a8f6fac7b833
+          gh run download 51167209941 -R "$GITHUB_REPOSITORY" -n MacIsle-1.2.0 -D dist
+          cd dist
+          test -s MacIsle-1.2.0.dmg
+          test -s MacIsle-1.2.0.zip
+          test -s SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          unzip -tq MacIsle-1.2.0.zip
+      - name: Publish existing tag without overwriting releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create v1.2.0 --repo "$GITHUB_REPOSITORY" --verify-tag --title "MacIsle 1.2.0" --notes-file docs/release-1.2.0.md dist/MacIsle-1.2.0.dmg dist/MacIsle-1.2.0.zip dist/SHA256SUMS.txt
