@@ -17,10 +17,27 @@ struct IslandMediaPage: View {
     var namespace: Namespace.ID
 
     @ObservedObject private var music = MusicManager.shared
+    @ObservedObject private var lyrics = IslandLyricsEngine.shared
+    @ObservedObject private var settings = IslandSettings.shared
+    @State private var showLyrics = false
 
     private var tint: Color { Color.islandTint(music.avgColor) }
 
     var body: some View {
+        ZStack(alignment: .topLeading) {
+            if showLyrics && settings.lyricsMode != .off {
+                lyricsCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            } else {
+                playerCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            }
+        }
+        .frame(width: 278, height: 148, alignment: .topLeading)
+        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: showLyrics)
+    }
+
+    private var playerCard: some View {
         ZStack(alignment: .topLeading) {
             // Artwork
             Button { music.openMusicApp() } label: {
@@ -42,13 +59,28 @@ struct IslandMediaPage: View {
                     .foregroundStyle(.white.opacity(0.55))
             }
             .lineLimit(1)
-            .frame(width: 150, alignment: .leading)
+            .frame(width: settings.lyricsMode != .off ? 132 : 150, alignment: .leading)
             .offset(x: 74, y: 31)
 
-            // Live waveform, tinted with the artwork colour
-            IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 5, barWidth: 2.2, spacing: 1.8)
-                .frame(width: 20, height: 16)
-                .offset(x: 278 - 20 - 20, y: 31)
+            // Subtle lyrics toggle + live waveform
+            HStack(spacing: 8) {
+                if settings.lyricsMode != .off {
+                    Button {
+                        showLyrics = true
+                    } label: {
+                        Image(systemName: lyrics.lines.isEmpty ? "quote.bubble" : "quote.bubble.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(lyrics.lines.isEmpty ? .white.opacity(0.32) : tint.opacity(0.92))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(IslandPressStyle())
+                    .help(tr("查看同步歌词", "Synced Lyrics"))
+                }
+                IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 5, barWidth: 2.2, spacing: 1.8)
+                    .frame(width: 20, height: 16)
+            }
+            .offset(x: settings.lyricsMode != .off ? (278 - 50 - 16) : (278 - 20 - 20), y: 28)
 
             // Scrubber row
             IslandScrubber(tint: tint)
@@ -60,7 +92,46 @@ struct IslandMediaPage: View {
                 .frame(width: 278, height: 34)
                 .offset(y: 117 - 17)
         }
-        .frame(width: 278, height: 148, alignment: .topLeading)
+    }
+
+    private var lyricsCard: some View {
+        VStack(spacing: 0) {
+            // Minimal header: mini artwork + title + close lyrics button
+            HStack(spacing: 8) {
+                IslandAlbumArt(image: music.albumArt, size: 22, radius: 5, dimmed: false)
+                    .matchedGeometryEffect(id: "island.art", in: namespace)
+                Text(music.songTitle.isEmpty ? tr("未在播放", "Not Playing") : music.songTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button { showLyrics = false } label: {
+                    Image(systemName: "quote.bubble.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(tint.opacity(0.16)))
+                }
+                .buttonStyle(IslandPressStyle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 11)
+
+            // 3-line Apple Music style spring-scrolling lyrics (click prev/next to seek)
+            IslandExpandedLyricsView(tint: tint)
+                .padding(.horizontal, 16)
+                .frame(height: 82)
+
+            // Compact bottom transport bar
+            HStack(spacing: 28) {
+                IslandTransportButton(symbol: "backward.fill", size: 13) { music.previousTrack() }
+                IslandTransportButton(symbol: music.isPlaying ? "pause.fill" : "play.fill", size: 17) { music.togglePlay() }
+                IslandTransportButton(symbol: "forward.fill", size: 13) { music.nextTrack() }
+            }
+            .frame(height: 26)
+            .padding(.bottom, 6)
+        }
     }
 
     private var transport: some View {

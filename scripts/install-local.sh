@@ -41,7 +41,7 @@ codesign --verify --deep --strict "$APP"
 
 $LSREG -u "$PWD/$APP_SRC" 2>/dev/null || true
 $LSREG -f "$APP"
-open "$APP" --args --desk-settings
+open "$APP"
 sleep 1.5
 pgrep -fl MacIsle
 codesign -d -r- "$APP" 2>&1 | grep -E "designated|Authority" || true

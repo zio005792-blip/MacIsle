@@ -28,6 +28,8 @@ class AppleMusicController: MediaControllerProtocol {
         return true
     }
 
+    private var retryCover: Task<Void, Never>?
+    private var requestID = UUID()
     private var notificationTask: Task<Void, Never>?
     
     // MARK: - Initialization
@@ -53,6 +55,7 @@ class AppleMusicController: MediaControllerProtocol {
     }
     
     deinit {
+        retryCover?.cancel()
         notificationTask?.cancel()
     }
     
@@ -128,9 +131,11 @@ class AppleMusicController: MediaControllerProtocol {
         await updatePlaybackInfo()
     }
     
-    func updatePlaybackInfo() async {
+    @MainActor func updatePlaybackInfo() async {
+        let request = UUID()
+        requestID = request
         guard let descriptor = try? await fetchPlaybackInfoAsync() else { return }
-        guard descriptor.numberOfItems >= 11 else { return }
+        guard request == requestID, descriptor.numberOfItems >= 11 else { return }
         var updatedState = self.playbackState
         
         updatedState.isPlaying = descriptor.atIndex(1)?.booleanValue ?? false
@@ -144,11 +149,31 @@ class AppleMusicController: MediaControllerProtocol {
         updatedState.repeatMode = RepeatMode(rawValue: Int(repeatModeValue)) ?? .off
         let volumePercentage = descriptor.atIndex(9)?.int32Value ?? 50
         updatedState.volume = Double(volumePercentage) / 100.0
-        updatedState.artwork = descriptor.atIndex(10)?.data as Data?
+        let same = updatedState.title == playbackState.title && updatedState.album == playbackState.album && updatedState.artist == playbackState.artist
+        if !same { retryCover?.cancel(); retryCover = nil }
+        let image = descriptor.atIndex(10)?.data
+        updatedState.artwork = image.flatMap { NSImage(data:$0) == nil ? nil : $0 } ?? (same ? playbackState.artwork : nil)
         let lovedState = descriptor.atIndex(11)?.booleanValue ?? false
         updatedState.isFavorite = lovedState
         updatedState.lastUpdated = Date()
         self.playbackState = updatedState
+        if updatedState.artwork != nil { retryCover?.cancel(); retryCover = nil }
+        guard updatedState.artwork == nil, retryCover == nil, updatedState.isPlaying else { return }
+        let expected = [updatedState.title, updatedState.artist, updatedState.album]
+        retryCover = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.retryCover = nil } }
+            for ms in [350, 900, 1800, 4000, 8000] {
+                do { try await Task.sleep(for:.milliseconds(ms)) } catch { return }
+                guard self?.isActive() == true, !Task.isCancelled else { return }
+                guard let info = try? await self?.fetchPlaybackInfoAsync(),
+                      !Task.isCancelled, let self,
+                      [self.playbackState.title,self.playbackState.artist,self.playbackState.album] == expected,
+                      [2,3,4].map({ info.atIndex($0)?.stringValue ?? "" }) == expected,
+                      let data = info.atIndex(10)?.data, NSImage(data:data) != nil else { continue }
+                self.playbackState.artwork = data
+                return
+            }
+        }
     }
     
     // MARK: - Private Methods
@@ -180,9 +205,13 @@ class AppleMusicController: MediaControllerProtocol {
                 end if
 
                 try
-                    set artData to data of artwork 1 of current track
+                    set artData to raw data of artwork 1 of current track
                 on error
-                    set artData to ""
+                    try
+                        set artData to data of artwork 1 of current track
+                    on error
+                        set artData to ""
+                    end try
                 end try
                 
                 set currentVolume to sound volume

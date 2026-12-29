@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import Vision
 
-struct PalmMotionSample: Sendable {
+struct PalmMotionSample: Codable, Sendable {
     let x: Double
     let y: Double
     let scale: Double
@@ -23,6 +23,8 @@ struct HandPoseResult: Sendable {
     let motion: PalmMotionSample?
     let landmarks: [CGPoint]
     let timestamp: Double
+    var contact: FingerContact?
+    var joints: [String:[Double]] = [:]
 }
 
 /// Persisted 28-dim linear classifier weights matching `挥掌` `FanProfile` (`wireless-fan-v1.npy`).
@@ -31,6 +33,12 @@ struct DeskFanModel: Codable, Sendable {
     let spread: [Double]
     let weights: [Double]
     let isCustom: Bool
+    var lateralLimit: Double? = nil
+    var fistLimit: Double? = nil
+
+    func acceptsFist(_ flag: Bool, _ motion: PalmMotionSample) -> Bool {
+        flag && motion.fistRatio <= (fistLimit ?? .infinity)
+    }
 
     static let defaultsKey = "desk.fan.v1"
 
@@ -76,8 +84,11 @@ struct DeskFanModel: Codable, Sendable {
         UserDefaults.standard.removeObject(forKey: defaultsKey)
     }
 
+    var directionThreshold: Double { lateralLimit == nil ? 0.33 : 0.22 }
+
     func score(_ f: [Double]) -> Double {
         guard f.count == 28 else { return 0 }
+        if let lateralLimit, f[6] + f[1] > lateralLimit + 0.15 { return 0 }
         var total = 0.0
         for k in 0..<28 {
             let z = max(-3.0, min(3.0, (f[k] - mean[k]) / max(1e-6, spread[k])))
@@ -87,11 +98,11 @@ struct DeskFanModel: Codable, Sendable {
     }
 
     /// Exact pure-Swift port of `fan.py` `FanProfile.fit`: ridge regression `(A^T A + 15 I) w = A^T y`.
-    static func fit(samples: [([Double], Double)]) -> DeskFanModel? {
+    static func fit(samples: [([Double], Double)], minimum: Int = 5) -> DeskFanModel? {
         let valid = samples.filter { $0.0.count == 28 }
         let posCount = valid.filter { $0.1 > 0 }.count
         let negCount = valid.filter { $0.1 < 0 }.count
-        guard posCount >= 5, negCount >= 5 else { return nil }
+        guard posCount >= minimum, negCount >= minimum else { return nil }
 
         let n = valid.count
         let d = 28
@@ -172,15 +183,44 @@ final class DeskVisionHand: @unchecked Sendable {
     private let presenceQueue = DispatchQueue(label: "MacIsle.DeskPresence", qos: .utility)
     private let busyLock = NSLock()
     private var visionBusy = false
+    private var pendingHand: (CGImage, Bool, Double)?
+    private func drainHands() {
+        while true {
+            busyLock.lock()
+            guard let next = pendingHand else {
+                visionBusy = false
+                busyLock.unlock()
+                return
+            }
+            pendingHand = nil
+            busyLock.unlock()
+            if ProcessInfo.processInfo.systemUptime - next.2 < 0.06 {
+                autoreleasepool { runVision(cgImage: next.0, flipVertical: next.1, timestamp: next.2) }
+            }
+        }
+    }
     private var presenceBusy = false
     private var lastPresenceCheck = 0.0
+    private var lastLumaGrid: [UInt8]?
     private var lastFist = false
 
     var onPreview: ((NSImage, Double) -> Void)?
     var onPose: ((HandPoseResult) -> Void)?
-    var onPresence: ((Bool, Double) -> Void)?
+    private var cropIndex = 0
+    var onPresence: ((SeatEvidence.Signal, Bool, Double, [Float]?, SeatScene?) -> Void)? // (personDetected, subtleMotion, timestamp, faceVector)
 
-    func process(jpeg: Data, wantPreview: Bool, detectHand: Bool, detectPresence: Bool, flipVertical: Bool) {
+    func process(jpeg: Data, wantPreview: Bool, detectHand: Bool, detectPresence: Bool, matchFace: Bool, fastPresence: Bool = false, flipVertical: Bool) {
+        // Fast-path: if neither preview nor hand tracking is needed, skip JPEG decode entirely
+        // unless the presence polling interval has actually elapsed (saves ~14 FPS JPEG decodes).
+        if !wantPreview && !detectHand {
+            guard detectPresence else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let interval = (matchFace || fastPresence) ? 0.80 : 2.0
+            busyLock.lock()
+            let due = !presenceBusy && (now - lastPresenceCheck >= interval)
+            busyLock.unlock()
+            guard due else { return }
+        }
         decodeQueue.async { [weak self] in
             guard let self else { return }
             guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
@@ -192,29 +232,21 @@ final class DeskVisionHand: @unchecked Sendable {
                 self.onPreview?(nsImage, now)
             }
 
-            if detectHand {
-                self.busyLock.lock()
-                let canRun = !self.visionBusy
-                if canRun { self.visionBusy = true }
-                self.busyLock.unlock()
-
-                if canRun {
-                    self.visionQueue.async { [weak self] in
-                        guard let self else { return }
-                        defer {
-                            self.busyLock.lock()
-                            self.visionBusy = false
-                            self.busyLock.unlock()
-                        }
-                        self.runVision(cgImage: cgImage, flipVertical: flipVertical, timestamp: now)
-                    }
-                }
+            // Keep just the newest sample while Vision processes the last one.
+            self.busyLock.lock()
+            self.pendingHand = detectHand ? (cgImage, flipVertical, now) : nil
+            let startWorker = detectHand && !self.visionBusy
+            if startWorker { self.visionBusy = true }
+            self.busyLock.unlock()
+            if startWorker {
+                self.visionQueue.async { [weak self] in self?.drainHands() }
             }
 
-            // Lazy camera presence check every ~1.8s (zero impact on hand tracking or LEDs)
+            // Efficient camera presence check: 0.80s when away/matching face, 2.0s when seated
             if detectPresence {
                 self.busyLock.lock()
-                let canCheck = !self.presenceBusy && (now - self.lastPresenceCheck >= 1.8)
+                let interval = (matchFace || fastPresence) ? 0.80 : 2.0
+                let canCheck = !self.presenceBusy && (now - self.lastPresenceCheck >= interval)
                 if canCheck {
                     self.presenceBusy = true
                     self.lastPresenceCheck = now
@@ -229,26 +261,148 @@ final class DeskVisionHand: @unchecked Sendable {
                             self.presenceBusy = false
                             self.busyLock.unlock()
                         }
-                        self.runPresence(cgImage: cgImage, flipVertical: flipVertical, timestamp: now)
+                        self.runPresence(cgImage: cgImage, matchFace: matchFace, flipVertical: flipVertical, timestamp: now)
                     }
                 }
             }
         }
     }
 
-    private func runPresence(cgImage: CGImage, flipVertical: Bool, timestamp: Double) {
+    private func runPresence(cgImage: CGImage, matchFace: Bool, flipVertical: Bool, timestamp: Double) {
         let orientation: CGImagePropertyOrientation = flipVertical ? .downMirrored : .up
         let faceReq = VNDetectFaceRectanglesRequest()
         let bodyReq = VNDetectHumanRectanglesRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        // Lift exposure/gamma in dim night lighting so Vision detects face & shoulders reliably
+        let handler: VNImageRequestHandler
+        if Self.isDarkFrame(cgImage), let lifted = Self.liftLowLight(cgImage, orientation: orientation) {
+            handler = VNImageRequestHandler(ciImage: lifted, options: [:])
+        } else {
+            handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        }
         do {
+            bodyReq.upperBodyOnly = true
             try handler.perform([faceReq, bodyReq])
-            let hasFace = !(faceReq.results?.isEmpty ?? true)
-            let hasBody = !(bodyReq.results?.isEmpty ?? true)
-            onPresence?(hasFace || hasBody, timestamp)
+            func evidence(_ faces: [VNFaceObservation], _ bodies: [VNHumanObservation],
+                          width: Int) -> SeatEvidence.Signal {
+                var best = SeatEvidence.Signal.empty
+                for face in faces {
+                    best = max(best, .rectangle(confidence: face.confidence,
+                        pixels: face.boundingBox.width * Double(width), face: true))
+                }
+                for body in bodies {
+                    best = max(best, .rectangle(confidence: body.confidence,
+                        pixels: body.boundingBox.width * Double(width), face: false))
+                }
+                return best
+            }
+            // Convert Vision bottom-left boxes to the upright grid. Prefer
+            // shoulders below the face, excluding the moving head itself.
+            func torso(_ faces: [VNFaceObservation], _ bodies: [VNHumanObservation]) -> CGRect? {
+                if let f = faces.max(by: { $0.boundingBox.width < $1.boundingBox.width })?.boundingBox {
+                    let y = 1 - f.minY
+                    if y < 0.90 {
+                        return CGRect(x:f.midX - 1.22*f.width,y:y,width:2.44*f.width,height:1.55*f.height)
+                    }
+                }
+                guard let b = bodies.max(by: { $0.boundingBox.width < $1.boundingBox.width })?.boundingBox else { return nil }
+                return CGRect(x:b.minX,y:1-b.maxY+0.38*b.height,width:b.width,height:0.54*b.height)
+            }
+            var region = torso(faceReq.results ?? [],bodyReq.results ?? [])
+            var signal = evidence(faceReq.results ?? [], bodyReq.results ?? [], width: cgImage.width)
+            // Vision downscales a full scene internally. Retry small subjects at
+            // a larger relative scale, rotating overlapping crops across the frame.
+            // Never feed partial crops to the identity check.
+            if signal == .empty {
+                let w = Double(cgImage.width), h = Double(cgImage.height)
+                let offset = [0.2, 0.0, 0.4][cropIndex]
+                cropIndex = (cropIndex + 1) % 3
+                let rect = CGRect(x:w*offset,y:h*0.12,width:w*0.60,height:h*0.76).integral
+                if let crop = cgImage.cropping(to:rect) {
+                    let faces = VNDetectFaceRectanglesRequest()
+                    let bodies = VNDetectHumanRectanglesRequest()
+                    bodies.upperBodyOnly = true
+                    let retry = VNImageRequestHandler(cgImage:crop, orientation:orientation, options:[:])
+                    try retry.perform([faces,bodies])
+                    if evidence(faces.results ?? [], bodies.results ?? [], width:crop.width) != .empty {
+                        signal = .tentative
+                        if let local = torso(faces.results ?? [],bodies.results ?? []) {
+                            let top = flipVertical ? h-rect.maxY : rect.minY
+                            region = CGRect(x:(rect.minX+local.minX*rect.width)/w,
+                                            y:(top+local.minY*rect.height)/h,
+                                            width:local.width*rect.width/w,height:local.height*rect.height/h)
+                        }
+                    }
+                }
+            }
+            let motion = detectSubtleMotion(cgImage)
+            let vector = matchFace ? OwnerProfile.vector(cgImage, orientation: orientation, faces: faceReq.results ?? []) : nil
+            let w = SeatScene.width, h = SeatScene.height
+            var grid = [UInt8](repeating:0,count:w*h)
+            let valid = grid.withUnsafeMutableBytes { bytes -> Bool in
+                guard let context = CGContext(data:bytes.baseAddress,width:w,height:h,bitsPerComponent:8,
+                    bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue)
+                    else { return false }
+                if flipVertical {
+                    context.translateBy(x:0,y:CGFloat(h))
+                    context.scaleBy(x:1,y:-1)
+                }
+                context.interpolationQuality = .medium
+                context.draw(cgImage,in:CGRect(x:0,y:0,width:w,height:h))
+                return true
+            }
+            onPresence?(signal, motion, timestamp, vector, valid ? SeatScene(grid:grid,torso:region) : nil)
         } catch {
             // Keep prior state on transient Vision error
         }
+    }
+
+    /// Lightweight 16x12 luma delta check (~0.05ms) to detect seated micro-motion in dim evening light
+    /// where face/upper-body detectors may temporarily miss. Only maintains an active seat; never wakes an empty desk.
+    private func detectSubtleMotion(_ image: CGImage) -> Bool {
+        let w = 16, h = 12
+        var grid = [UInt8](repeating: 0, count: w * h)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &grid, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+            space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        defer { lastLumaGrid = grid }
+        guard let prev = lastLumaGrid, prev.count == grid.count else { return false }
+        var diffSum = 0
+        for i in 0..<grid.count {
+            diffSum += abs(Int(grid[i]) - Int(prev[i]))
+        }
+        let meanDiff = Double(diffSum) / Double(grid.count)
+        return meanDiff > 4.2
+    }
+
+    private static func isDarkFrame(_ image: CGImage) -> Bool {
+        let w = 16, h = 12
+        var grid = [UInt8](repeating: 0, count: w * h)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &grid, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+            space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let mean = Double(grid.reduce(0) { $0 + Int($1) }) / Double(grid.count)
+        return mean < 62
+    }
+
+    private static func liftLowLight(_ image: CGImage, orientation: CGImagePropertyOrientation) -> CIImage? {
+        let oriented = CIImage(cgImage: image).oriented(orientation)
+        guard let gamma = CIFilter(name: "CIGammaAdjust") else { return oriented }
+        gamma.setValue(oriented, forKey: kCIInputImageKey)
+        gamma.setValue(0.52, forKey: "inputPower")
+        let bright = gamma.outputImage ?? oriented
+        guard let controls = CIFilter(name: "CIColorControls") else { return bright }
+        controls.setValue(bright, forKey: kCIInputImageKey)
+        controls.setValue(1.18, forKey: kCIInputContrastKey)
+        controls.setValue(0.06, forKey: kCIInputBrightnessKey)
+        return controls.outputImage ?? bright
     }
 
     private static func median(_ values: [Double]) -> Double {
@@ -258,9 +412,9 @@ final class DeskVisionHand: @unchecked Sendable {
         return n % 2 == 1 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2])
     }
 
-    private func runVision(cgImage: CGImage, flipVertical: Bool, timestamp: Double) {
+    func runVision(cgImage: CGImage, flipVertical: Bool, timestamp: Double) {
         let request = VNDetectHumanHandPoseRequest()
-        request.maximumHandCount = 1
+        request.maximumHandCount = 2
         let orientation: CGImagePropertyOrientation = flipVertical ? .downMirrored : .up
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
@@ -270,14 +424,14 @@ final class DeskVisionHand: @unchecked Sendable {
             return
         }
 
-        guard let obs = request.results?.first,
+        guard request.results?.count == 1, let obs = request.results?.first,
               let pts = try? obs.recognizedPoints(.all) else {
             lastFist = false
             onPose?(HandPoseResult(palm: nil, isFist: false, motion: nil, landmarks: [], timestamp: timestamp))
             return
         }
 
-        func pt(_ joint: VNHumanHandPoseObservation.JointName, minConf: Float = 0.15) -> CGPoint? {
+        func pt(_ joint: VNHumanHandPoseObservation.JointName, minConf: Float = 0.30) -> CGPoint? {
             guard let p = pts[joint], p.confidence >= minConf else { return nil }
             return CGPoint(x: p.location.x, y: 1.0 - p.location.y)
         }
@@ -301,9 +455,27 @@ final class DeskVisionHand: @unchecked Sendable {
 
         var palm: CGPoint?
         var motion: PalmMotionSample?
-        var fist = lastFist
+        var contact: FingerContact?
+        var fist = false
 
-        if let w = wrist, !mcps.isEmpty {
+        // Pinching curls the other three fingers. Detect it independently of
+        // the open-palm tracker and the mean fingertip distance used for fists.
+        if let w = pt(.wrist, minConf: 0.24),
+           let thumb = pt(.thumbTip, minConf: 0.24),
+           let index = pt(.indexTip, minConf: 0.24) {
+            let width = iMCP.flatMap { i in lMCP.map { dist(i, $0) } }
+            let length = pt(.middleMCP, minConf: 0.24).map { dist(w, $0) }
+            let unit = max(width ?? 0, length ?? 0)
+            if unit >= 0.04 && unit < 0.8 {
+                let gap = dist(thumb,index) / unit
+                let reach = min(dist(w,index),dist(w,thumb)) / unit
+                if gap > 0.34 || (reach >= 0.98 && dist(w,index) >= 1.02 * unit) {
+                    contact = FingerContact(x:(thumb.x+index.x)*0.5, gap:gap)
+                }
+            }
+        }
+
+        if let w = wrist, mcps.count >= 3 {
             let mx = mcps.map(\.x).reduce(0, +) / Double(mcps.count)
             let my = mcps.map(\.y).reduce(0, +) / Double(mcps.count)
             let px = (w.x + mx) * 0.5
@@ -337,15 +509,16 @@ final class DeskVisionHand: @unchecked Sendable {
                 let avgTip = tipDists.reduce(0, +) / Double(tipDists.count)
                 ratio = avgTip / scale
                 if ratio < 1.05 { fist = true }
-                else if ratio > 1.20 { fist = false }
+                else if ratio < 1.13 && lastFist { fist = true }
             } else {
                 if scale > 0.03 && !tipDists.isEmpty {
                     ratio = (tipDists.reduce(0, +) / Double(tipDists.count)) / scale
                 }
                 fist = false
             }
+            if let contact, contact.gap <= 0.23 { fist = false }
             lastFist = fist
-            let openPalm = !fist && (extendedCount >= 1 || tipDists.count < 3)
+            let openPalm = !fist && extendedCount >= 2 && tipDists.count >= 2
 
             var fanA = 0.0, fanFX = 0.0, fanArea = 0.0
             var hasFan = false
@@ -358,7 +531,7 @@ final class DeskVisionHand: @unchecked Sendable {
                 hasFan = true
             }
 
-            if scale >= 0.035 && scale <= 0.95 {
+            if scale >= 0.048 && scale <= 0.78 {
                 motion = PalmMotionSample(
                     x: px * aspect,
                     y: py,
@@ -379,7 +552,11 @@ final class DeskVisionHand: @unchecked Sendable {
             isFist: fist,
             motion: motion,
             landmarks: allLandmarks,
-            timestamp: timestamp
+            timestamp: timestamp,
+            contact: contact,
+            joints: Dictionary(uniqueKeysWithValues: pts.map { key,p in
+                (String(describing:key.rawValue),[Double(p.location.x),1-Double(p.location.y),Double(p.confidence)])
+            })
         ))
     }
 }
@@ -423,7 +600,7 @@ final class WirelessDouyinEngine {
     }
 
     static var isDouyinFrontmost: Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.bytedance.douyin.desktop"
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == DeskPlayback.douyinID
     }
 
     func reset() {
@@ -475,8 +652,8 @@ final class WirelessDouyinEngine {
         guard let feat = captureFanCycle(m, nowMs: t) else { return nil }
         let score = model.score(feat)
         lastFanScore = score
-        if score > 0.16 { return .next }
-        if score < -0.16 { return .previous }
+        if score > model.directionThreshold { return .next }
+        if score < -model.directionThreshold { return .previous }
         return nil
     }
 
@@ -595,7 +772,8 @@ final class WirelessDouyinEngine {
 
     func update(motion: PalmMotionSample?, timeSeconds t: Double) -> Direction? {
         guard let m = motion, m.scale >= 0.035, m.scale <= 0.95 else {
-            if t - lastSeen > 0.45 { history.removeAll() }
+            if t - lastSeen > 0.22 { history.removeAll() }
+            if t - lastSeen > 0.44 { fanBuf.removeAll() }
             stateLabel = "抖音前台 · 等待手掌"
             return nil
         }
@@ -605,9 +783,9 @@ final class WirelessDouyinEngine {
                 return nil
             }
             history.removeAll()
-            cooldownUntil = t + 0.65
+            cooldownUntil = t + 0.50
             recoilBlockDir = (fanDir == .next) ? .previous : .next
-            recoilBlockUntil = t + 1.85
+            recoilBlockUntil = t + 1.55
             stateLabel = fanDir == .next ? "抖音 · 翻掌下一个" : "抖音 · 翻掌上一个"
             return fanDir
         }
@@ -630,7 +808,7 @@ final class WirelessDouyinEngine {
         history.removeAll { t - $0.t > 0.40 }
         stateLabel = "抖音前台 · 就绪（翻掌/挥掌）"
 
-        guard history.count >= 2 else { return nil }
+        guard history.count >= 3 else { return nil }
 
         var pathY = 0.0
         var prev = current
@@ -639,23 +817,23 @@ final class WirelessDouyinEngine {
             pathY += abs(prev.y - start.y)
             prev = start
             let dt = t - start.t
-            guard dt >= 0.04 else { continue }
+            guard dt >= 0.065, history.count - idx >= 3 else { continue }
 
             let dy = current.y - start.y
             let dx = current.x - start.x
             let avgScale = (current.scale + start.scale) * 0.5
-            let minTravel = max(0.06, 0.38 * avgScale)
+            let minTravel = max(0.085, 0.50 * avgScale)
 
             if abs(dy) >= minTravel &&
-               abs(dy) / dt >= 0.48 &&
-               abs(dy) >= abs(dx) * 0.45 &&
-               abs(dy) >= 0.68 * pathY {
+               abs(dy) / dt >= 0.45 &&
+               abs(dy) >= abs(dx) * 0.90 &&
+               abs(dy) >= 0.72 * pathY {
                 let dir: Direction = dy < 0 ? .next : .previous
                 if dir == recoilBlockDir && t < recoilBlockUntil { continue }
                 history.removeAll()
-                cooldownUntil = t + 0.65
+                cooldownUntil = t + 0.50
                 recoilBlockDir = (dir == .next) ? .previous : .next
-                recoilBlockUntil = t + 1.85
+                recoilBlockUntil = t + 1.55
                 stateLabel = dir == .next ? "抖音 · 下一个视频" : "抖音 · 上一个视频"
                 return dir
             }

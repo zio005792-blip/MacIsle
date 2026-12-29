@@ -147,7 +147,13 @@ struct IslandMetrics {
         let h = compactHeight
         switch activity {
         case .agent: return h + 28
-        case .music: return h + 8
+        case .music:
+            let lyrics = IslandLyricsEngine.shared
+            if lyrics.hasCompactLine, let line = lyrics.activeLine {
+                let maxEar = min(148, max(h + 44, (Self.windowSize.width - idleWidth) / 2 - 14))
+                return IslandLyricMetrics.compactEarWidth(for: line.text, baseEar: max(h + 26, 86), maxEar: maxEar)
+            }
+            return h + 8
         case .keepAwake: return h + 2
         case .charging: return h + 20
         }
@@ -163,6 +169,15 @@ struct IslandMetrics {
         case .idle:
             return CGSize(width: idleWidth, height: h)
         case .compact(let a):
+            if a == .music, !hasHardwareNotch {
+                let lyrics = IslandLyricsEngine.shared
+                if lyrics.hasCompactLine, let line = lyrics.activeLine {
+                    // Snug asymmetric floating pill: left (art + waveform ~54pt) + 12pt gap + lyric (86...216pt) + padding
+                    let lyricW = min(216, max(86, IslandLyricMetrics.width(of: line.text) + 14))
+                    let totalW = min(Self.windowSize.width - 40, (h - 6) + 6 + 16 + 12 + lyricW + 20)
+                    return CGSize(width: totalW, height: h)
+                }
+            }
             return CGSize(width: idleWidth + 2 * sideWidth(for: a), height: h)
         case .hud:
             return CGSize(width: idleWidth + 2 * (h + 46), height: h)

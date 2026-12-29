@@ -22,6 +22,7 @@ struct IslandCompactContent: View {
     @ObservedObject private var ui = IslandUIState.shared
     @ObservedObject private var agents = AgentCenter.shared
     @ObservedObject private var shots = ScreenshotShelf.shared
+    @ObservedObject private var lyrics = IslandLyricsEngine.shared
 
     private var tint: Color { Color.islandTint(music.avgColor) }
 
@@ -79,12 +80,47 @@ struct IslandCompactContent: View {
                 }
             }
         case .music:
-            IslandCompactLayout(size: size, sideWidth: side) {
-                IslandAlbumArt(image: music.albumArt, size: h - 6, radius: (h - 6) * 0.26, dimmed: !music.isPlaying)
-                    .matchedGeometryEffect(id: "island.art", in: namespace)
-            } trailing: {
-                IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.3, spacing: 2.0)
-                    .frame(width: 18, height: max(15, h - 8))
+            if lyrics.hasCompactLine {
+                if !metrics.hasHardwareNotch {
+                    // Snug floating pill with zero wasted empty gap in the center
+                    let artSize = h - 6
+                    let leftBlock = artSize + 6 + 16
+                    let lyricAvail = max(72, size.width - leftBlock - 30)
+                    HStack(spacing: 10) {
+                        HStack(spacing: 6) {
+                            IslandAlbumArt(image: music.albumArt, size: artSize, radius: artSize * 0.26, dimmed: !music.isPlaying)
+                                .matchedGeometryEffect(id: "island.art", in: namespace)
+                            IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.1, spacing: 1.8)
+                                .frame(width: 16, height: max(13, h - 10))
+                        }
+                        IslandCompactLyricView(tint: tint, availableWidth: lyricAvail)
+                    }
+                    .padding(.leading, 6)
+                    .padding(.trailing, 10)
+                    .frame(width: size.width, height: size.height, alignment: .leading)
+                } else {
+                    IslandCompactLayout(size: size, sideWidth: side) {
+                        HStack(spacing: 6) {
+                            IslandAlbumArt(image: music.albumArt, size: h - 6, radius: (h - 6) * 0.26, dimmed: !music.isPlaying)
+                                .matchedGeometryEffect(id: "island.art", in: namespace)
+                            IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.1, spacing: 1.8)
+                                .frame(width: 16, height: max(13, h - 10))
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 3)
+                    } trailing: {
+                        IslandCompactLyricView(tint: tint, availableWidth: max(56, side - 12))
+                            .padding(.trailing, 4)
+                    }
+                }
+            } else {
+                IslandCompactLayout(size: size, sideWidth: side) {
+                    IslandAlbumArt(image: music.albumArt, size: h - 6, radius: (h - 6) * 0.26, dimmed: !music.isPlaying)
+                        .matchedGeometryEffect(id: "island.art", in: namespace)
+                } trailing: {
+                    IslandWaveform(color: tint, isPlaying: music.isPlaying, bars: 4, barWidth: 2.3, spacing: 2.0)
+                        .frame(width: 18, height: max(15, h - 8))
+                }
             }
         case .keepAwake:
             IslandCompactLayout(size: size, sideWidth: side) {

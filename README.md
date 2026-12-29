@@ -21,7 +21,7 @@ Made for external displays and Macs without an island; on notched MacBooks it wr
 | ⌘⇧I | Open from the keyboard; ← → switch cards, number keys jump, Esc closes and returns to your app |
 | Right-click the island | Quick menu: Settings, Keep Awake, camera dot |
 
-When something is going on, the pill widens: an icon on the left, a status on the right (elapsed time, progress, waveform). If two things are happening at once, the second one buds off into a small bubble.
+When something is going on, the pill widens: an icon on the left, a status on the right (elapsed time, progress, waveform, or synced lyrics). If two things are happening at once, the second one buds off into a small bubble — **tap the bubble to smoothly swap it into the main island** (just like iOS Dynamic Island; urgent AI attention requests always keep priority).
 
 ---
 
@@ -45,7 +45,8 @@ Requires running the connect script once — see [Connect Claude Code / Codex / 
 When a command that ran longer than 20 seconds finishes (e.g. `xcodebuild`, `npm install`, `docker build`), the island tells you whether it succeeded and how long it took. Interactive commands such as `vim` or `ssh` are ignored.
 
 ### Also
-- **Music**: artwork, real-time audio spectrum and optional beat-driven pulse with adjustable intensity; rhythmic fallback when system audio is unavailable (live capture requires macOS 14.2+)
+- **Music & Synced Lyrics**: artwork, real-time audio spectrum, optional beat-driven pulse with adjustable intensity (live capture requires macOS 14.2+), and minimalist single-line synced lyrics with Apple Music-style Gaussian-blur transitions, album-tinted progress sheen, and smooth marquee for long lines; hides cleanly during long instrumental gaps. Multi-source lookup (LRCLIB + NetEase fallback) with local caching and a Settings toggle (`Compact & Expanded` / `Expanded Only` / `Off`)
+- **Multi-Activity Bubble Swap**: when multiple activities run at once (AI Tasks, Music, Keep Awake), tap the detached bubble to swap it into the main island pill
 - **Keep Awake**: stops your Mac from dimming or sleeping — handy for long builds or presenting
 - **Hides in full screen**: watching video full screen (Douyin, Bilibili, video sites, players…) hides the island; choose always hide / always show in Settings
 - **Charging**: shows the battery level when you plug in or unplug
@@ -59,7 +60,7 @@ Each card has its own size and the island morphs smoothly between them. When it 
 
 | Card | What it does |
 | --- | --- |
-| **Music** | Artwork, title, seekable progress bar, previous / play-pause / next |
+| **Music** | Artwork, title, seekable progress bar, previous / play-pause / next, and a top-right toggle for a 3-line Apple Music-style depth-blurred synced lyrics view (tap previous/next line to seek) |
 | **AI Tasks** | All AI and long-terminal tasks; click to jump to the conversation; clear finished ones |
 | **Screenshots** | Collect, preview, copy or drag recent screenshots; authorize a screenshot folder |
 | **System** | CPU, memory and network up / down with graphs |
@@ -82,6 +83,13 @@ Each clipboard entry offers one-click conversions; the result is copied for you:
 
 Clipboard history is kept in memory only and cleared on quit; items that password managers mark as concealed are never recorded.
 
+### Light Studio (Optional ESP32-CAM + WS2812B Hardware Integration)
+If you have an **ESP32-CAM + 60-LED WS2812B light strip**, open **Menu bar › Light Studio…** to connect directly over native USB serial — no external bridge app required:
+- **Album-Color Aurora Sync**: extracts representative palette colors from the current cover art and shares real-time kick-onset events with the Dynamic Island for smooth, eye-safe ambient lighting
+- **Apple Vision Air Gestures**: pinch-and-drag to adjust volume or playback position, fist to pause/resume (automatically routing between Douyin and music players), palm flick to switch videos/tracks, plus on-device personal gesture recording & calibration
+- **Presence & Owner Wake**: combines camera vision, optional on-device owner face matching, and BLE proximity radar for automatic welcome/away curtain animations; keeps running with low overhead after the window closes
+
+See [docs/光轨工作台.md](docs/光轨工作台.md) (Chinese) for wiring, calibration, and usage details.
 ---
 
 ## Smart pick
@@ -100,7 +108,7 @@ Menu bar icon › Settings, or right-click the island › Settings.
 - **Appearance**: pill size, virtual camera dot, show the pill when idle
 - **Interaction**: hover-to-open and its delay, swipe distance to page, flick distance, haptics, keyboard shortcut
 - **Cards**: show / hide, reorder with ↑ ↓
-- **Media & System**: Now Playing source, beat pulse and intensity, system audio permission, volume / brightness, file shelf
+- **Media & System**: Light Studio, Now Playing source, Island lyrics (`Compact & Expanded` / `Expanded Only` / `Off`), beat pulse and intensity, system audio permission, volume / brightness, file shelf
 - **Smart**: smart pick, show the reason, forget learned habits, clipboard history
 - **Screenshots**: folder authorization and screenshot shelf settings
 

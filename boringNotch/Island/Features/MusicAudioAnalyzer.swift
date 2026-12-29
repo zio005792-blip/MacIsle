@@ -29,6 +29,7 @@ struct AudioVisualSample {
     var b4: CGFloat = 0
     /// Instant-attack decaying drum-beat envelope in 0...1.
     var beatPulse: CGFloat = 0
+    var beatAge: Double = .infinity
     /// Continuous smoothed low-end sub-bass energy in 0...1.
     var bassEnergy: CGFloat = 0
     /// Instant-impact damped horizontal micro-vibration (-1...1) on drum hits.
@@ -253,6 +254,7 @@ final class MusicAudioAnalyzer: ObservableObject {
             return AudioVisualSample(
                 b0: b0, b1: b1, b2: b2, b3: b3, b4: b4,
                 beatPulse: pulse,
+                beatAge: beatAge,
                 bassEnergy: bass,
                 vibeX: vibeX,
                 vibeY: vibeY,
@@ -382,6 +384,7 @@ private final class CoreAudioTapEngine: @unchecked Sendable {
         telemetry.bands = (0, 0, 0, 0, 0)
         telemetry.subBass = 0
         telemetry.lastBeatStrength = 0
+        telemetry.lastBeatTime = 0
         telemetry.peakRMS = 0
         os_unfair_lock_unlock(telemetryLock)
     }
@@ -685,7 +688,7 @@ private final class CoreAudioTapEngine: @unchecked Sendable {
             guard gotBlock else { break }
 
             let now = CACurrentMediaTime()
-            let result = dsp.processMicroBlock(block, at: now)
+            let result = dsp.processMicroBlock(block)
 
             os_unfair_lock_lock(telemetryLock)
             if result.spectrumUpdated {
@@ -855,13 +858,9 @@ private final class AudioDSPEngine {
 
     // Time-domain rising-edge kick onset state.
     private var fastBassEnv: Float = 0
-    private var slowBassEnv: Float = 0.002
-    private var prevFastBass: Float = 0
-    private var riseAvg: Float = 0.0005
-    private var riseVar: Float = 0.000001
+    private var detector = KickOnset()
     private var bassPeakCeiling: Float = 0.08
-    private var lastBeatTime: CFTimeInterval = 0
-    private var warmupBlocks = 0
+
 
     // Smoothed 5-band spectrum levels + per-band adaptive AGC & rolling floor.
     private var smoothedBands: [Float] = [0, 0, 0, 0, 0]
@@ -896,11 +895,8 @@ private final class AudioDSPEngine {
         hpZ1 = 0; hpZ2 = 0
         lpZ1 = 0; lpZ2 = 0
         fastBassEnv = 0
-        slowBassEnv = 0.002
-        prevFastBass = 0
-        riseAvg = 0.0005
-        riseVar = 0.000001
-        warmupBlocks = 0
+        detector = KickOnset()
+        bassPeakCeiling = 0.08
         microBlockCounter = 0
         bandFloors = [0, 0, 0, 0, 0]
     }
@@ -946,7 +942,7 @@ private final class AudioDSPEngine {
         lpA2 = Float((1.0 - alphaLP) / a0LP)
     }
 
-    func processMicroBlock(_ block: [Float], at now: CFTimeInterval) -> Result {
+    func processMicroBlock(_ block: [Float]) -> Result {
         // 1. Append 128 samples into the 1024-sample FFT sliding buffer.
         let keep = Self.fftSize - Self.microBlockSize
         slidingBuffer.withUnsafeMutableBufferPointer { dst in
@@ -980,8 +976,6 @@ private final class AudioDSPEngine {
         // Fast rising envelope (~3 ms attack, ~35 ms decay) for instant kick-drum onset detection.
         let fastAlpha: Float = blockBassRMS > fastBassEnv ? 0.68 : 0.085
         fastBassEnv += (blockBassRMS - fastBassEnv) * fastAlpha
-        let rise = max(0, fastBassEnv - prevFastBass)
-        prevFastBass = fastBassEnv
 
         if blockBassRMS > bassPeakCeiling {
             bassPeakCeiling = bassPeakCeiling * 0.78 + blockBassRMS * 0.22
@@ -991,34 +985,11 @@ private final class AudioDSPEngine {
         let subTarget: Float = rms > 0.0003 ? min(1.0, fastBassEnv / max(0.015, bassPeakCeiling)) : 0
         smoothedSubBass += (subTarget - smoothedSubBass) * (subTarget > smoothedSubBass ? 0.55 : 0.14)
 
-        // Rising-edge kick trigger (ZERO lookahead -> ~2.7 ms latency!).
-        var beatTriggered = false
-        var beatStrength: Float = 0
-        var beatStrengthBoost: Float = 0
-
-        if warmupBlocks >= 36 && rms > 0.001 {
-            let riseStd = sqrt(max(1e-9, riseVar))
-            let riseThresh = max(0.0032, riseAvg + 2.35 * riseStd)
-            let ratio = fastBassEnv / max(0.0025, slowBassEnv)
-            let cooldownOK = (now - lastBeatTime) >= 0.24
-
-            if cooldownOK && rise > riseThresh && ratio > 1.48 && fastBassEnv > bassPeakCeiling * 0.28 && blockBassRMS > 0.009 {
-                let excess = (rise - riseThresh) / max(riseStd * 2.5, riseAvg * 1.25, 0.005)
-                beatStrength = min(1.0, max(0.45, 0.48 + excess * 0.52))
-                lastBeatTime = now
-                beatTriggered = true
-            } else if (now - lastBeatTime) < 0.025 && fastBassEnv > slowBassEnv * 1.5 {
-                beatStrengthBoost = min(1.0, fastBassEnv / max(0.02, bassPeakCeiling))
-            }
-        }
-
-        // Update slow baseline & rise statistics AFTER evaluating the current onset.
-        slowBassEnv += (blockBassRMS - slowBassEnv) * (blockBassRMS > slowBassEnv ? 0.024 : 0.015)
-        slowBassEnv = max(0.001, slowBassEnv)
-        let diff = rise - riseAvg
-        riseAvg += diff * 0.03
-        riseVar += (diff * diff - riseVar) * 0.03
-        warmupBlocks += 1
+        let strike = detector.process(bass:blockBassRMS, level:rms,
+                                      duration:Double(Self.microBlockSize)/sampleRate)
+        let beatTriggered = strike > 0
+        let beatStrength = strike
+        let beatStrengthBoost = detector.boost
 
         // 3. Run 1024-pt FFT spectrum every 2 micro-blocks (256-sample hop = 187.5 Hz!).
         microBlockCounter += 1
@@ -1109,5 +1080,57 @@ private final class AudioDSPEngine {
             beatStrength: beatStrength,
             beatStrengthBoost: beatStrengthBoost
         )
+    }
+}
+
+/// Kick detection from measured energy only. Timings use the number of audio
+/// samples, so draining several queued blocks at once cannot invent a rhythm.
+struct KickOnset {
+    private var elapsed = 0.0, sinceHit = 10.0
+    private var body: Float = 0, baseline: Float = 0, levelPeak: Float = 0
+    private var floor: Float = 0, ceiling: Float = 0.035
+    private var risingFor = 0.0
+    private var armed = true
+    private(set) var boost: Float = 0
+
+    mutating func process(bass:Float, level:Float, duration dt:Double) -> Float {
+        elapsed += dt
+        sinceHit += dt
+        boost = 0
+        func follow(_ old:Float, _ new:Float, _ seconds:Double) -> Float {
+            old + (new-old)*Float(1-exp(-dt/seconds))
+        }
+        // Follow several blocks rather than individual low-frequency half waves.
+        body = follow(body,bass,bass > body ? 0.005 : 0.035)
+        levelPeak = follow(levelPeak,level,level > levelPeak ? 0.004 : 0.035)
+        let contrast = body / max(0.003,baseline)
+        let impact = body - floor
+        let relative = body / max(0.012,ceiling)
+        defer {
+            baseline = follow(baseline,body,body > baseline ? 0.07 : 0.045)
+            floor = follow(floor,body,body > floor ? 0.022 : 0.009)
+            ceiling = max(0.012,body,follow(ceiling,body,0.85))
+        }
+        if contrast < 1.15 || body < 0.003 { armed = true }
+        if sinceHit < 0.023 {
+            boost = min(1,0.16 + 0.55*relative + 0.29*min(1,impact/max(0.008,ceiling*0.4)))
+        }
+        // Stricter rhythmic kick isolation: rejects bass-guitar/vocal rumble and chaotic double-hits
+        let transient = contrast > 1.54 && impact > max(0.004,body*0.28)
+        let bassPresent = body > 0.007 && body > levelPeak*0.33 && relative > 0.28
+        risingFor = transient && bassPresent ? risingFor + dt : 0
+        guard armed, elapsed > 0.09, sinceHit >= 0.265, risingFor >= 0.004 else { return 0 }
+        armed = false
+        sinceHit = 0
+        risingFor = 0
+        return min(1,0.20 + 0.52*relative + 0.28*min(1,impact/max(0.008,ceiling*0.4)))
+    }
+
+    /// Snappy near-zero-latency thump: peaks at ~8 ms (instead of 28 ms) and settles cleanly in ~160 ms.
+    static func displacement(age:Double, strength:Double) -> Double {
+        guard age >= 0, age < 0.19, strength > 0 else { return 0 }
+        let attack = 1.0 - exp(-age / 0.0035)
+        let decay = exp(-age / 0.052)
+        return min(1.0, attack * decay * 1.28) * min(1.0, strength)
     }
 }

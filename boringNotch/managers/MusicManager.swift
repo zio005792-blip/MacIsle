@@ -36,6 +36,7 @@ class MusicManager: ObservableObject {
     @Published var album: String = "Self Love"
     @Published var isPlayerIdle: Bool = true
     @Published var animations: BoringAnimations = .init()
+    private(set) var coverPalette = [Glow]()
     @Published var avgColor: NSColor = .white
     @Published var bundleIdentifier: String? = nil
     @Published var songDuration: TimeInterval = 0
@@ -216,6 +217,7 @@ class MusicManager: ObservableObject {
         if hasContentChange {
             self.triggerFlipAnimation()
 
+            if state.artwork == nil { coverPalette = [] }
             if artworkChanged, let artwork = state.artwork {
                 self.updateArtwork(artwork)
             } else if state.artwork == nil {
@@ -227,8 +229,8 @@ class MusicManager: ObservableObject {
             }
             self.artworkData = state.artwork
 
-            if artworkChanged || state.artwork == nil {
-                // Update last artwork change values
+            do {
+                // Track metadata also changes between tracks sharing one cover.
                 self.lastArtworkTitle = state.title
                 self.lastArtworkArtist = state.artist
                 self.lastArtworkAlbum = state.album
@@ -535,7 +537,10 @@ class MusicManager: ObservableObject {
             guard let self = self else { return }
 
             if let artworkImage = NSImage(data: artworkData) {
+                let colors = artworkImage.cgImage(forProposedRect:nil,context:nil,hints:nil).map(CoverPalette.extract) ?? []
                 DispatchQueue.main.async { [weak self] in
+                    guard self?.artworkData == artworkData else { return }
+                    self?.coverPalette = colors
                     self?.usingAppIconForArtwork = false
                     self?.updateAlbumArt(newAlbumArt: artworkImage)
                 }

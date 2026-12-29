@@ -22,6 +22,7 @@ struct IslandRootView: View {
     @ObservedObject private var agents = AgentCenter.shared
     @ObservedObject private var shots = ScreenshotShelf.shared
     @ObservedObject private var settings = IslandSettings.shared
+    @ObservedObject private var lyrics = IslandLyricsEngine.shared
 
     @Namespace private var namespace
     @State private var hovering = false
@@ -29,6 +30,7 @@ struct IslandRootView: View {
     @State private var hoverTask: Task<Void, Never>?
     @State private var dropDebounce: Task<Void, Never>?
     @State private var pendingTab: IslandTab?
+    @State private var preferredPrimary: IslandActivity?
     @State private var hapticTick = false
     /// Dwell bookkeeping for hover-to-open. A reference type, so polling never re-renders the view.
     @State private var dwell = HoverDwell()
@@ -38,13 +40,19 @@ struct IslandRootView: View {
 
     // MARK: - What to show
 
-    /// Live activities in priority order. The first one owns the island, the second gets the bubble.
+    /// Live activities in priority order. Tapping the detached bubble swaps it into the main pill (Apple iOS style).
     private var activities: [IslandActivity] {
         var list: [IslandActivity] = []
         if agents.needsAttention != nil { list.append(.agent) }
         if agents.needsAttention == nil, agents.primary != nil { list.append(.agent) }
         if coordinator.musicLiveActivityEnabled && (music.isPlaying || !music.isPlayerIdle) { list.append(.music) }
         if awake.isActive { list.append(.keepAwake) }
+        if agents.needsAttention == nil,
+           let pref = preferredPrimary,
+           let idx = list.firstIndex(of: pref), idx > 0 {
+            list.remove(at: idx)
+            list.insert(pref, at: 0)
+        }
         return list
     }
 
@@ -163,7 +171,13 @@ struct IslandRootView: View {
             if let bubble {
                 IslandBubbleContent(activity: bubble, diameter: d)
                     .contentShape(Circle())
-                    .onTapGesture { open(to: tab(for: bubble)) }
+                    .onTapGesture {
+                        withAnimation(IslandMotion.morph) {
+                            preferredPrimary = bubble
+                        }
+                        hapticTick.toggle()
+                    }
+                    .help(tr("点击切换到主岛显示", "Tap to swap into main island"))
                     .offset(x: size.width * scale / 2 + m.bubbleGap * scale + d * scale / 2,
                             y: m.topGap + (size.height * scale - d) / 2)
                     .transition(.asymmetric(
@@ -444,7 +458,7 @@ private struct IslandBeatGlowOverlay: View {
 
     var body: some View {
         let shape = IslandBodyShape(geometry: geometry)
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !active)) { context in
             let _ = context.date
             let glow: Double = active
                 ? Double(MusicAudioAnalyzer.shared.sample(isPlaying: true).glow * min(1.3, intensity) * (isExpanded ? 0.55 : 1.0))
@@ -499,12 +513,7 @@ private final class BeatDriverNSView: NSView {
     private var pressDamp: CGFloat = 1
     private var lastTime: CFTimeInterval = 0
 
-    // Critically-damped physical spring driven by discrete drum-beat impulses.
     private var springPos: CGFloat = 0
-    private var springVel: CGFloat = 0
-    private var smoothBass: CGFloat = 0
-    private var lastBeatCount: UInt64 = 0
-    private var hasSeededBeatCount = false
     nonisolated(unsafe) private var displayLink: CADisplayLink?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -551,14 +560,13 @@ private final class BeatDriverNSView: NSView {
             stopDisplayLink(resetTransform: true)
             return
         }
-        let shouldRun = active || gain > 0.002 || abs(springPos) > 0.002 || abs(springVel) > 0.01
+        let shouldRun = active || gain > 0.002 || abs(springPos) > 0.002
         if shouldRun {
             if displayLink == nil {
                 let link = self.displayLink(target: self, selector: #selector(tick))
                 link.add(to: .main, forMode: .common)
                 displayLink = link
                 lastTime = 0
-                hasSeededBeatCount = false
             }
         } else {
             stopDisplayLink(resetTransform: true)
@@ -570,9 +578,6 @@ private final class BeatDriverNSView: NSView {
         displayLink = nil
         lastTime = 0
         springPos = 0
-        springVel = 0
-        smoothBass = 0
-        hasSeededBeatCount = false
         if resetTransform, let layer = window?.contentView?.layer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -602,54 +607,27 @@ private final class BeatDriverNSView: NSView {
 
         let audio = MusicAudioAnalyzer.shared.sample(isPlaying: active)
 
-        if active {
-            if !hasSeededBeatCount {
-                lastBeatCount = audio.beatCount
-                hasSeededBeatCount = true
-            } else if audio.beatCount != lastBeatCount {
-                lastBeatCount = audio.beatCount
-                // Smooth critically-damped velocity kick: starts moving on frame 0 with zero teleport/snap.
-                let strength = max(0.45, min(1.0, audio.beatStrength))
-                springVel = min(84, springVel + strength * 64.0)
-            }
+        // Sample the same timestamp as the LEDs. The analytic critically
+        // damped response is independent of refresh rate and dropped frames.
+        if active && audio.isLiveAudio {
+            springPos = CGFloat(KickOnset.displacement(age:audio.beatAge, strength:Double(audio.beatStrength)))
+        } else {
+            springPos *= CGFloat(exp(-dt * 32))
         }
-
-        // Integrate critically-damped spring (k=680, c=48 => ~35 ms smooth peak ~0.90, ~130 ms settle).
-        let subSteps = dt > (1.0 / 90.0) ? 2 : 1
-        let h = CGFloat(dt) / CGFloat(subSteps)
-        for _ in 0..<subSteps {
-            let accel = -680.0 * springPos - 48.0 * springVel
-            springVel += accel * h
-            springPos += springVel * h
-            if springPos < 0 {
-                springPos = 0
-                if springVel < 0 { springVel = 0 }
-            } else if springPos > 1.35 {
-                springPos = 1.35
-                if springVel > 0 { springVel = 0 }
-            }
-        }
-
-        // Smooth sub-bass breathing floor for sustained 808s without any jitter.
-        let bassTarget: CGFloat = active ? audio.bassEnergy : 0
-        smoothBass += (bassTarget - smoothBass) * min(1, CGFloat(dt) * 12)
-
-        if !active && gain <= 0.002 && springPos <= 0.002 && abs(springVel) <= 0.01 && smoothBass <= 0.002 {
+        if !active && gain <= 0.002 && springPos <= 0.002 {
             stopDisplayLink(resetTransform: true)
             return
         }
 
         let eff = gain * intensity * pressDamp
 
-        // Clean speaker-diaphragm radial thump + subtle vertical bass nudge (zero horizontal twitching).
-        let scaleAmpX = (0.032 * (1 - expandedMix) + 0.008 * expandedMix) * eff
-        let scaleAmpY = (0.048 * (1 - expandedMix) + 0.010 * expandedMix) * eff
-        let bassAmpX = (0.007 * (1 - expandedMix) + 0.002 * expandedMix) * eff
-        let bassAmpY = (0.010 * (1 - expandedMix) + 0.003 * expandedMix) * eff
-        let nudgeY = (0.95 * (1 - expandedMix) + 0.25 * expandedMix) * eff
+        // Clean, crisp speaker-diaphragm radial thump + subtle vertical bass nudge (zero wobble).
+        let scaleAmpX = (0.024 * (1 - expandedMix) + 0.006 * expandedMix) * eff
+        let scaleAmpY = (0.036 * (1 - expandedMix) + 0.008 * expandedMix) * eff
+        let nudgeY = (0.65 * (1 - expandedMix) + 0.18 * expandedMix) * eff
 
-        let scaleX = 1.0 + springPos * scaleAmpX + smoothBass * bassAmpX
-        let scaleY = 1.0 + springPos * scaleAmpY + smoothBass * bassAmpY
+        let scaleX = 1.0 + springPos * scaleAmpX
+        let scaleY = 1.0 + springPos * scaleAmpY
         let offsetY = springPos * nudgeY
 
         // sublayerTransform pivots around root layer's anchorPoint (verified with CALayer.convert)

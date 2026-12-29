@@ -27,8 +27,19 @@ final class IslandSettings: ObservableObject {
     @AppStorage("island.music.beatPulse") var beatPulse: Bool = true
     /// Strength multiplier for the music beat vibration (0.4…1.8).
     @AppStorage("island.music.beatIntensity") var beatIntensity: Double = 1.0
+    /// Synced lyrics display mode on the Dynamic Island ("both", "expanded", "off").
+    @AppStorage("island.music.lyricsMode") var lyricsModeRaw: String = IslandLyricsMode.both.rawValue
     @AppStorage("island.tabs.hidden") private var hiddenRaw: String = ""
     @AppStorage("island.tabs.order") private var orderRaw: String = ""
+
+    var lyricsMode: IslandLyricsMode {
+        get { IslandLyricsMode(rawValue: lyricsModeRaw) ?? .both }
+        set {
+            lyricsModeRaw = newValue.rawValue
+            objectWillChange.send()
+            IslandLyricsEngine.shared.reloadIfNeeded()
+        }
+    }
 
     var hiddenTabs: Set<IslandTab> {
         Set(hiddenRaw.split(separator: ",").compactMap { IslandTab(rawValue: String($0)) })

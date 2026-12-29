@@ -147,6 +147,14 @@ struct IslandSettingsPane: View {
                 .onChange(of: mediaSource) { _, _ in
                     NotificationCenter.default.post(name: .mediaControllerChanged, object: nil)
                 }
+                Picker(tr("灵动岛歌词", "Island lyrics"), selection: Binding(
+                    get: { settings.lyricsMode },
+                    set: { settings.lyricsMode = $0 }
+                )) {
+                    ForEach(IslandLyricsMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
                 Toggle(tr("随音乐鼓点微微震动", "Vibrate subtly to music beats"), isOn: $settings.beatPulse)
                 if settings.beatPulse {
                     LabeledContent(tr("鼓点震动强度", "Beat intensity")) {

@@ -19,13 +19,19 @@ import SwiftUI
             w.center()
             window = w
         }
+        desk.isWindowVisible = true
         desk.start()
         NSApp.activate(ignoringOtherApps:true)
         window?.makeKeyAndOrderFront(nil)
     }
     func windowWillClose(_ notification: Notification) {
-        // Keep LED & gesture bridge running in background; only stop live preview UI when window closes.
+        // Keep LED & gesture bridge running in background; stop UI preview & SwiftUI canvas updates when closed.
+        desk.isWindowVisible = false
         desk.cameraPreviewOn = false
+        if desk.isRecordingTrace { desk.finishRecordingTrace(save:false) }
+        if desk.learningChair { desk.stopChair() }
+        if desk.enrolling { desk.cancelOwner() }
+        if desk.isCalibrating { desk.cancelCalibration() }
     }
 }
 
@@ -33,8 +39,10 @@ struct DeskStudio: View {
     @ObservedObject var d: DeskSession
     @State var page = 0
     @State private var confirm = false
+    @State private var clearSamples = false
+    @State private var clearOwner = false
     let accent = Color(red:0.38,green:0.93,blue:0.87)
-    let tabs = ["氛围灯","隔空手势","离席感知","设备"]
+    let tabs = ["氛围灯","隔空手势","手势录制","离席感知","设备"]
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             HStack {
@@ -43,7 +51,6 @@ struct DeskStudio: View {
                 Circle().fill(d.online ? accent : (d.live ? Color.orange : Color.secondary)).frame(width:7,height:7)
                 Text(d.status).foregroundStyle(.secondary)
                 Toggle("灯带",isOn:$d.power).toggleStyle(.switch).controlSize(.small)
-                    .onChange(of:d.power) { _,on in if on { d.paused = false } }
             }
             strip
             HStack(spacing:6) {
@@ -52,24 +59,25 @@ struct DeskStudio: View {
                         Text(tabs[i]).font(.headline).frame(maxWidth:.infinity).padding(.vertical,9)
                             .foregroundStyle(page == i ? accent : Color.secondary)
                             .background(page == i ? accent.opacity(0.12) : .clear,in:RoundedRectangle(cornerRadius:10))
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).disabled(d.collecting && page != i)
                 }
             }
-            Group {
+            ScrollView {
                 switch page {
                 case 1: gestures
-                case 2: radar
-                case 3: device
+                case 2: samples
+                case 3: radar
+                case 4: device
                 default: lamps
                 }
-            }.frame(maxWidth:.infinity,alignment:.leading)
+            }.id(page).frame(maxWidth:.infinity,alignment:.leading)
             Spacer(minLength:0)
             HStack {
                 Image(systemName:d.live ? "dot.radiowaves.left.and.right" : "shield.lefthalf.filled")
                 Text(d.live ? "关闭窗口后灯带与手势继续在后台运行" : "配置保存在本机，连接后生效")
                 Spacer()
                 Button(d.live ? "断开连接" : "连接设置") {
-                    if d.live { d.disconnect() } else { page = 3 }
+                    if d.live { d.disconnect() } else { page = 4 }
                 }
             }.foregroundStyle(.secondary).font(.callout)
         }
@@ -85,6 +93,9 @@ struct DeskStudio: View {
                 Text(d.options.mode.rawValue).font(.title3.bold())
                 Spacer()
                 Text(d.track).lineLimit(1).truncationMode(.tail).foregroundStyle(.secondary)
+                if d.online, let rate = d.ledFPS, rate > 0 {
+                    Text("灯带 \(rate) FPS").font(.caption.monospacedDigit()).foregroundStyle(accent).fixedSize()
+                }
                 Text(d.audio).foregroundStyle(.secondary).fixedSize()
             }
             Canvas { context,size in
@@ -99,9 +110,9 @@ struct DeskStudio: View {
                 for (i,c) in d.lights.enumerated() {
                     let x = pitch*(CGFloat(i)+0.5)
                     let color = Color(red:min(1,sqrt(c.r)*1.75),green:min(1,sqrt(c.g)*1.75),blue:min(1,sqrt(c.b)*1.75))
-                    let p = CGPoint(x:x,y:y)
-                    context.fill(Path(ellipseIn:CGRect(x:x-42,y:y-40,width:84,height:80)),
-                                 with:.radialGradient(Gradient(colors:[color.opacity(0.32),.clear]),center:p,startRadius:0,endRadius:42))
+                    // Lightweight soft halo + crisp LED bead (replaces 60 expensive radialGradient shaders)
+                    context.fill(Path(ellipseIn:CGRect(x:x-11,y:y-14,width:22,height:28)),
+                                 with:.color(color.opacity(0.16)))
                     context.fill(Path(roundedRect:CGRect(x:x-3.5,y:y-6,width:7,height:12),cornerRadius:3),
                                  with:.color(color.opacity(0.95)))
                 }
@@ -127,13 +138,27 @@ struct DeskStudio: View {
                 Slider(value:$d.options.brightness) { Text("亮度") }
                 Text("\(Int(d.options.brightness*100))%").monospacedDigit().frame(width:45)
             }
+            if d.options.mode == .album && !d.palette.isEmpty {
+                HStack(spacing:10) {
+                    Text("封面主色")
+                    ForEach(d.palette.indices,id:\.self) { i in
+                        let c = d.palette[i]
+                        RoundedRectangle(cornerRadius:6).fill(Color(.sRGB,red:c.r,green:c.g,blue:c.b))
+                            .frame(width:46,height:23).overlay(RoundedRectangle(cornerRadius:6).stroke(.white.opacity(0.2)))
+                    }
+                    Spacer()
+                    Text("随鼓点渐变").foregroundStyle(.secondary)
+                }
+            } else {
             HStack {
-                Text("色相")
+                Text(d.options.mode == .album ? "无封面 · 备用色" : "色相")
                 Slider(value:$d.options.hue).tint(Color(hue:d.options.hue,saturation:0.85,brightness:1))
                 Circle().fill(Color(hue:d.options.hue,saturation:0.85,brightness:1)).frame(width:18)
             }.disabled([.tide,.sunset].contains(d.options.mode))
+            }
             HStack {
                 Toggle("反转灯带方向",isOn:$d.options.reverse)
+                Button("播放欢迎灯效") { d.welcome() }.disabled(!d.online || !d.power || d.away)
                 Spacer()
                 if d.diagnostics.map({ $0 & 8 != 0 }) == true {
                     Label("板端已限亮",systemImage:"sun.min")
@@ -144,25 +169,44 @@ struct DeskStudio: View {
     }
     var gestures: some View {
         VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Picker("镜头",selection:Binding(get:{d.cameraMode},set:{d.selectCamera($0)})) {
+                    Text("全景").tag(UInt8(0))
+                    Text("中央清晰").tag(UInt8(3))
+                    Text("中央极速").tag(UInt8(4))
+                }.labelsHidden().pickerStyle(.segmented).disabled(d.collecting || d.pairing)
+                if d.online, let rate = d.usbBaud {
+                    Text("USB \(rate / 1000) kbps").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if d.cameraPreviewOn { Text("手势 \(d.handFPS) FPS").monospacedDigit().foregroundStyle(accent) }
+            }
+            Text(d.cameraMode == 0 ? "320 × 240 · 保留全视野，适合离席感知" :
+                (d.cameraMode == 4 ? "160 × 120" : "320 × 240") + " · 仅取中央区域，请把手放在画面里。离席感知需单独校准空座。")
+                .font(.caption).foregroundStyle(.secondary)
             HStack(alignment:.top,spacing:14) {
                 cameraPreviewBox
                 VStack(alignment:.leading,spacing:9) {
                     Toggle("摄像头实时预览",isOn:$d.cameraPreviewOn).disabled(!d.online)
-                    Toggle("光轨隔空手势（音量/切歌/暂停继续）",isOn:$d.options.gestures).disabled(!d.online)
-                    Toggle("抖音前台联动（翻掌切视频/握拳暂停继续/横移音量）",isOn:$d.options.douyinGestures).disabled(!d.online)
                     HStack(spacing:14) {
+                        Toggle("光轨手势",isOn:$d.options.gestures).disabled(!d.online)
+                        Toggle("挥手切歌",isOn:$d.options.swipeTracks).disabled(!d.options.gestures)
+                    }
+                    Toggle("抖音前台联动（翻掌切视频、捏合音量）",isOn:$d.options.douyinGestures).disabled(!d.online)
+                    HStack(spacing:14) {
+                        Toggle("握拳暂停",isOn:$d.options.fistEnabled)
                         Toggle("左右镜像",isOn:$d.options.mirror)
                         Toggle("上下翻转",isOn:$d.options.flipVertical)
                     }
-                    Picker("滑动控制",selection:$d.options.seek) {
+                    Picker("捏合拖动",selection:$d.options.seek) {
                         Text("系统音量").tag(false)
                         Text("播放进度").tag(true)
                     }.pickerStyle(.segmented)
+                    Text("捏合拖动时显示光点。先张掌再握拳半秒可暂停或继续，抖音在前台时只控视频。").font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Text(d.online ? d.handStatus : "未连接").foregroundStyle(accent)
                         Spacer()
                         if d.previewFPS > 0.5 {
-                            Text(String(format:"%.1f FPS", d.previewFPS)).monospacedDigit().foregroundStyle(.secondary)
+                            Text(String(format:"接收 %.1f FPS", d.previewFPS)).monospacedDigit().foregroundStyle(.secondary)
                         }
                     }.font(.callout)
                     if !AXIsProcessTrusted() {
@@ -197,9 +241,7 @@ struct DeskStudio: View {
                     Button("重新校准") { d.startCalibration() }.buttonStyle(.bordered).controlSize(.small).disabled(!d.online)
                 }
                 Spacer()
-                Button(d.isRecordingTrace ? "录制中…" : "录制诊断 10s") {
-                    if !d.isRecordingTrace { d.startRecordingTrace(seconds: 10) }
-                }.buttonStyle(.bordered).controlSize(.small).disabled(!d.online || d.isRecordingTrace)
+                Button("录制动作…") { page = 2 }.disabled(d.collecting)
             }
             HStack(spacing:10) {
                 Text(d.telemetryLine).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
@@ -261,6 +303,18 @@ struct DeskStudio: View {
                 Stepper("\(Int(d.options.presenceDelay))s",value:$d.options.presenceDelay,in:10...120,step:10)
                     .fixedSize()
             }
+            HStack {
+                if d.learningChair {
+                    Button("取消采样") { d.stopChair() }
+                } else {
+                    Button(d.chairReady ? "重新记住空座" : "记住空座") { d.learnChair() }
+                        .disabled(!d.online || !d.options.cameraPresence || d.collecting || d.pairing)
+                    if d.chair != nil { Button("删除空座参考") { d.forgetChair() } }
+                }
+                Text(d.chairHint.isEmpty ? (d.chairReady ? "已校准" : "离开画面约 10 秒，采集空椅子的亮度特征") : d.chairHint)
+                    .font(.caption).foregroundStyle(accent)
+            }
+            ownerPanel
             Divider().opacity(0.2)
             HStack {
                 Label(d.radar.state.rawValue,systemImage:"antenna.radiowaves.left.and.right").foregroundStyle(accent)
@@ -278,6 +332,27 @@ struct DeskStudio: View {
                     Text("请检查地址").foregroundStyle(.orange)
                 }
                 Toggle("启用雷达",isOn:$d.options.radar).disabled(!d.online || (DeskWire.address(d.options.beacon) == nil && !d.options.radar))
+            }
+            HStack {
+                Text(d.bleStatus).foregroundStyle(.secondary)
+                Spacer()
+                Button(d.pairing ? "查找中…" : "近距离查找") { d.scanNearby() }
+                    .disabled(!d.online || d.pairing || d.collecting)
+                    .help("短暂重连主板，暂停画面和灯光约 10 秒")
+            }
+            if !d.pairingHint.isEmpty {
+                HStack {
+                    Text(d.pairingHint).foregroundStyle(accent)
+                    if !d.candidate.isEmpty {
+                        Text(d.candidate).monospaced()
+                        Button("使用并启用") {
+                            d.options.beacon = d.candidate
+                            d.options.radar = true
+                            d.candidate = ""
+                            d.pairingHint = ""
+                        }
+                    }
+                }
             }
             HStack {
                 Text("信号趋势").foregroundStyle(.secondary)
@@ -307,7 +382,7 @@ struct DeskStudio: View {
                     if d.lockEnabled { d.lockEnabled = false } else { confirm = true }
                 }.disabled(!d.lockEnabled && (!d.live || !d.options.radar || d.radar.state != .near))
             }
-            Text("1 米内亮灯，持续超过 3 米熄灯。地址轮换或失联时不锁屏。串口发 P 可辅助查地址。").foregroundStyle(.secondary)
+            Text("1 米内亮灯，持续超过 3 米熄灯。地址轮换或失联时不锁屏。近距离查找会短暂重连主板。").foregroundStyle(.secondary)
         }.alert("本次连接允许离开锁屏？",isPresented:$confirm) {
             Button("取消",role:.cancel) {}
             Button("允许") {
@@ -321,7 +396,7 @@ struct DeskStudio: View {
             Label("ESP32-CAM   /   WS2812B   ·   1 米   ·   60 像素   ·   GPIO 14",systemImage:"cpu").font(.headline)
             Text("MacIsle 原生 USB 直连 ESP32-CAM（已完整集成挥掌，请先退出旧版「挥掌」避免抢占串口）。")
             Text("灯带、实时摄像头画面、光轨手势、抖音刷视频与 BLE 雷达全部合一。")
-            Text("USB 直连 460800  ·  60 RGB  ·  Apple Vision 手势  ·  BLE 雷达").monospaced().foregroundStyle(.secondary)
+            Text("USB 直连 · 自动速率  ·  60 RGB  ·  Apple Vision 手势  ·  BLE 雷达").monospaced().foregroundStyle(.secondary)
             if let flags = d.diagnostics, let latency = d.latency {
                 HStack(spacing:22) {
                     Label("\(latency) ms 往返",systemImage:"timer")
@@ -341,6 +416,85 @@ struct DeskStudio: View {
                     }.buttonStyle(.bordered)
                 }
             }
+        }
+    }
+}
+
+extension DeskStudio {
+    var ownerPanel: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Label("本人唤醒",systemImage:"person.crop.circle").font(.headline)
+                Text(d.faceStatus.isEmpty ? (d.owner.prints.isEmpty ? "尚未录入" : "已录入") : d.faceStatus)
+                    .font(.callout).foregroundStyle(accent)
+                Spacer()
+                if d.enrolling {
+                    Button("取消录入") { d.cancelOwner() }
+                } else {
+                    Button(d.owner.prints.isEmpty ? "录入人脸" : "重新录入") { d.startOwner() }
+                        .disabled(!d.online || d.collecting || d.pairing)
+                    if !d.owner.prints.isEmpty {
+                        Button("删除") { clearOwner = true }
+                    }
+                }
+            }
+            Toggle("入座时确认本人，在座期间不重复比对",isOn:$d.options.ownerOnlyWake)
+                .disabled(!d.options.cameraPresence || d.owner.prints.isEmpty || d.enrolling)
+            Text("连续无人达到离席时间后，返回需重新确认。本机只存特征，不存照片，仅用于灯光。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(12).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+         .alert("删除本机人脸特征并关闭本人唤醒？",isPresented:$clearOwner) {
+             Button("取消",role:.cancel) {}
+             Button("删除",role:.destructive) { d.forgetOwner() }
+         }
+    }
+
+    var samples: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack(alignment:.top,spacing:18) {
+                cameraPreviewBox
+                VStack(alignment:.leading,spacing:11) {
+                    HStack {
+                        Label("动作样本",systemImage:"hand.raised.fill").font(.headline)
+                        Spacer()
+                        Text("\(d.clipCount) 段").foregroundStyle(.secondary)
+                        Toggle("预览",isOn:$d.cameraPreviewOn).disabled(!d.online)
+                    }
+                    Picker("标签",selection:$d.clipLabel) {
+                        ForEach(ClipLabel.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                    }.disabled(d.isRecordingTrace)
+                    if d.isRecordingTrace {
+                        ProgressView(value:Double(10-d.secondsLeft),total:10)
+                        HStack {
+                            Text("录制中 · \(d.secondsLeft)s").monospacedDigit().foregroundStyle(.orange)
+                            Spacer()
+                            Button("取消") { d.finishRecordingTrace(save:false) }
+                            Button("停止并保存") { d.finishRecordingTrace() }
+                        }
+                    } else {
+                        Button { d.startRecordingTrace() } label: {
+                            Label("开始录制 10 秒",systemImage:"record.circle").frame(maxWidth:.infinity)
+                        }.buttonStyle(.borderedProminent).disabled(!d.online || d.collecting || d.pairing)
+                    }
+                    Text(d.lastTraceSummary.isEmpty ? "只存手部关键点和动作特征。录制时不执行控制。" : d.lastTraceSummary)
+                        .font(.callout).foregroundStyle(accent).fixedSize(horizontal:false,vertical:true)
+                    Text(d.telemetryLine).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            Text("上下翻掌各录至少 5 个完整动作。再选「日常动作」重现误触。握拳素材用于校准收指幅度，横移和左右挥用于排除误触。")
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Button("本机训练手势") { d.trainClips() }.disabled(d.clipCount == 0)
+                Button("恢复默认模型") { d.resetFanModel(); d.lastTraceSummary = "已恢复默认模型" }.disabled(!d.isCustomFanModel)
+                Spacer()
+                Button("查看素材") { NSWorkspace.shared.open(DeskLibrary.clips) }.disabled(d.clipCount == 0)
+                Button("删除最近一段") { d.deleteClip(all:false) }.disabled(d.clipCount == 0)
+                Button("清空…") { clearSamples = true }.disabled(d.clipCount == 0)
+            }.disabled(d.isRecordingTrace).controlSize(.small)
+        }.alert("清空所有手势素材？已训练的模型会保留。",isPresented:$clearSamples) {
+            Button("取消",role:.cancel) {}
+            Button("清空",role:.destructive) { d.deleteClip(all:true) }
         }
     }
 }

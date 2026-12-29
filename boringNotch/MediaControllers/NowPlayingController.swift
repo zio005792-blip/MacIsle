@@ -270,8 +270,10 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             newPlaybackState.artwork = Data(
                 base64Encoded: artworkDataString.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-        } else if !diff {
-            newPlaybackState.artwork = nil
+        } else if diff && newPlaybackState.title == playbackState.title &&
+                    newPlaybackState.artist == playbackState.artist && newPlaybackState.album == playbackState.album &&
+                    (payload.parentApplicationBundleIdentifier ?? payload.bundleIdentifier ?? playbackState.bundleIdentifier) == playbackState.bundleIdentifier {
+            newPlaybackState.artwork = playbackState.artwork
         }
 
         if let dateString = payload.timestamp,

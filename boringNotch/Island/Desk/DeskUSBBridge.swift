@@ -6,8 +6,10 @@ import IOKit.serial
 /// Native macOS USB serial bridge for ESP32-CAM (`USB2` / `DSK2` protocol).
 /// Replaces the external Python `挥掌` UDP relay so MacIsle talks directly to `/dev/cu.usbserial-*`.
 final class DeskUSBBridge: @unchecked Sendable {
-    private static let rates: [UInt32] = [115200, 230400, 460800, 921600]
-    private static let targetBaud: UInt32 = 460800
+    private static let rates: [UInt32] = [115200, 230400, 460800, 921600, 1000000, 1500000]
+    private var rate = DeskLinkRate() // USB worker only
+    var onBaud: ((UInt32) -> Void)?
+    private var corruptImages = 0
     private static let ch340VID: Int = 0x1A86 // 6790
     private static let ch340PID: Int = 0x7523 // 29987
     private static let iossiospeed: UInt = 0x80045402 // _IOW('T', 2, speed_t)
@@ -41,6 +43,66 @@ final class DeskUSBBridge: @unchecked Sendable {
     private var worker: Thread?
     private var latestFrame: Data?
     private var videoWanted = false
+    private var cameraMode: UInt8 = 0
+
+    func setCameraMode(_ mode: UInt8) {
+        lock.lock()
+        cameraMode = mode
+        lock.unlock()
+    }
+
+    private func selectedMode() -> UInt8 {
+        lock.lock()
+        defer { lock.unlock() }
+        return cameraMode
+    }
+
+    var onNearby: ((String?) -> Void)?
+    private var nearbyRequested = false
+
+    func requestNearby() {
+        lock.lock()
+        nearbyRequested = true
+        lock.unlock()
+    }
+
+    private func awaitingScan() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nearbyRequested
+    }
+
+    // The bundled firmware accepts P only before switching to the binary protocol.
+    private func scan(_ fd: Int32) throws {
+        var candidate: String?
+        defer {
+            lock.lock()
+            nearbyRequested = false
+            lock.unlock()
+            onNearby?(candidate)
+        }
+        try writeAll(fd: fd, data: Data([80]))
+        let until = ProcessInfo.processInfo.systemUptime + 12
+        var bytes = [UInt8](repeating:0,count:256)
+        var response = Data()
+        while isRunning() && ProcessInfo.processInfo.systemUptime < until {
+            var event = pollfd(fd:fd,events:Int16(POLLIN),revents:0)
+            guard Darwin.poll(&event,1,100) > 0 else { continue }
+            let n = Darwin.read(fd,&bytes,bytes.count)
+            if n <= 0 { break }
+            response.append(contentsOf:bytes.prefix(n))
+            if response.count > 2048 { break }
+            let lines = String(decoding:response,as:UTF8.self).components(separatedBy:"\n")
+            for line in lines.dropLast() {
+                if line.contains("No unique") { return }
+                if let r = line.range(of:"Verify address: ") {
+                    let raw = String(line[r.upperBound...]).trimmingCharacters(in:.whitespacesAndNewlines)
+                    if DeskWire.address(raw) != nil { candidate = raw }
+                    return
+                }
+            }
+        }
+    }
 
     var onReply: ((Data) -> Void)?
     var onJPEG: ((Data) -> Void)?
@@ -60,6 +122,7 @@ final class DeskUSBBridge: @unchecked Sendable {
 
     func stop() {
         lock.lock()
+        nearbyRequested = false
         running = false
         latestFrame = nil
         videoWanted = false
@@ -97,30 +160,43 @@ final class DeskUSBBridge: @unchecked Sendable {
     }
 
     private func loop() {
+        // A failed fast negotiation must not leave older USB2 firmware offline.
+        rate = DeskLinkRate()
         while isRunning() {
             do {
-                try runSession()
+                try runSession(baud: rate.baud)
             } catch {
+                let errorCode = error as NSError
+                if errorCode.domain == "DeskUSB", [3,4].contains(errorCode.code) {
+                    rate.failure()
+                }
                 onError?(error.localizedDescription)
                 Thread.sleep(forTimeInterval: 0.6)
             }
         }
     }
 
-    private func runSession() throws {
+    private func runSession(baud: UInt32) throws {
         let portPath = try findCH340Port()
-        let fd = try openAndHandshake(path: portPath, baud: Self.targetBaud)
+        let mode = selectedMode()
+        let fd = try openAndHandshake(path: portPath, baud: baud, mode:mode)
         defer { Darwin.close(fd) }
 
+        var reported = false
+        corruptImages = 0
+        rate.resetEvidence()
         var buffer = Data()
         buffer.reserveCapacity(32768)
         var readChunk = [UInt8](repeating: 0, count: 4096)
         var lastReceived = ProcessInfo.processInfo.systemUptime
         var lastSent = 0.0
+        var videoStart: Double?
+        var receivedImages = 0
         var lastPayload = Data(repeating: 0, count: 191)
 
         while isRunning() {
             let now = ProcessInfo.processInfo.systemUptime
+            if awaitingScan() || selectedMode() != mode { return }
             let (newFrame, video) = takeState()
             if let newFrame { lastPayload = newFrame }
 
@@ -128,26 +204,45 @@ final class DeskUSBBridge: @unchecked Sendable {
                 throw NSError(domain: "DeskUSB", code: 4, userInfo: [NSLocalizedDescriptionKey: "USB 设备未响应"])
             }
 
+            if !video {
+                videoStart = nil
+                receivedImages = 0
+                corruptImages = 0
+                rate.resetEvidence()
+            } else if let start = videoStart {
+                if now - start >= 5 {
+                    if now - start > 6 {
+                        rate.resetEvidence() // sleep or worker scheduling gap
+                    } else if rate.window(images:receivedImages, corrupt:corruptImages) {
+                        return
+                    }
+                    videoStart = now
+                    receivedImages = 0
+                    corruptImages = 0
+                }
+            } else { videoStart = now }
             if newFrame != nil || now - lastSent >= 0.14 {
                 var body = Data(capacity: 192)
                 body.append(lastPayload)
-                body.append(video ? 1 : 0)
+                body.append(video ? 3 : 0) // video + optional measured LED rate
                 let pkt = Self.makePacket(body: body)
                 try writeAll(fd: fd, data: pkt)
                 lastSent = now
             }
 
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let pr = Darwin.poll(&pfd, 1, 6)
+            let pr = Darwin.poll(&pfd, 1, 3)
             if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(fd, &readChunk, readChunk.count)
                 if n > 0 {
                     buffer.append(contentsOf: readChunk.prefix(n))
                     for record in extractRecords(from: &buffer) {
+                        if !reported { onBaud?(baud); reported = true }
                         lastReceived = ProcessInfo.processInfo.systemUptime
-                        if record.count == 6 && record.starts(with: [77, 73, 1]) {
+                        if (record.count == 6 || record.count == 7) && record.starts(with: [77, 73, 1]) {
                             onReply?(record)
                         } else if record.count > 100 {
+                            receivedImages += 1
                             onJPEG?(record)
                         }
                     }
@@ -180,13 +275,14 @@ final class DeskUSBBridge: @unchecked Sendable {
                 (UInt32(buffer[base + 8]) << 16) |
                 (UInt32(buffer[base + 9]) << 24)
 
-            if size != 6 && !(size > 100 && size < 24000) {
+            if size != 6 && size != 7 && !(size > 100 && size < 24000) {
                 buffer.removeFirst(4)
                 continue
             }
             if buffer.count < 10 + size { break }
             let payload = Data(buffer[(base + 10)..<(base + 10 + size)])
             if Self.crc32(payload) != expectedCRC {
+                if size > 100 { corruptImages += 1 }
                 buffer.removeFirst(4)
                 continue
             }
@@ -196,7 +292,7 @@ final class DeskUSBBridge: @unchecked Sendable {
         return results
     }
 
-    private func openAndHandshake(path: String, baud: UInt32) throws -> Int32 {
+    private func openAndHandshake(path: String, baud: UInt32, mode: UInt8) throws -> Int32 {
         let fd = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard fd >= 0 else {
             let err = String(cString: strerror(errno))
@@ -245,18 +341,21 @@ final class DeskUSBBridge: @unchecked Sendable {
                 throw NSError(domain: "DeskUSB", code: 3, userInfo: [NSLocalizedDescriptionKey: "未检测到 ESP32 USB2 固件"])
             }
 
-            // Negotiate 460800 baud
+            if awaitingScan() { try scan(fd) }
+            // Indices 4 and 5 select buffered camera rates. Keep legacy indices intact.
             let rateIdx = UInt8(Self.rates.firstIndex(of: baud) ?? 2)
             var body = Data(repeating: 0, count: 192)
             body[0] = 66 // 'B'
             body[1] = rateIdx
+            body[2] = mode == 0 && baud <= 1000000 ? 36 : (mode == 4 ? 32 : 22)
+            body[3] = mode
             try writeAll(fd: fd, data: Self.makePacket(body: body))
             tcdrain(fd)
-            Thread.sleep(forTimeInterval: 0.06)
+            Thread.sleep(forTimeInterval: 0.10)
 
             var speed = speed_t(baud)
             if ioctl(fd, Self.iossiospeed, &speed) != 0 {
-                throw NSError(domain: "DeskUSB", code: 3, userInfo: [NSLocalizedDescriptionKey: "切换 460800 波特率失败"])
+                throw NSError(domain: "DeskUSB", code: 3, userInfo: [NSLocalizedDescriptionKey: "切换 \(baud) 波特率失败"])
             }
             tcflush(fd, TCIFLUSH)
             return fd
@@ -334,5 +433,51 @@ final class DeskUSBBridge: @unchecked Sendable {
             IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
         ) as? NSNumber
         return v?.intValue == vid && p?.intValue == pid
+    }
+}
+
+// One observation window is five seconds of active video. No inference from
+// frame count alone: low light and detailed scenes change the JPEG cadence.
+struct DeskLinkRate {
+    private(set) var baud: UInt32 = 1500000
+    private var bad = 0, stable = 0, failures = 0, attempts = 0
+    mutating func resetEvidence() { stable = 0; bad = 0 }
+    mutating func failure() {
+        resetEvidence()
+        failures += 1
+        if failures >= 2 {
+            baud = baud == 1500000 ? 1000000 : 460800
+            failures = 0
+        }
+    }
+    mutating func window(images: Int, corrupt: Int) -> Bool {
+        if images > 0 { failures = 0 }
+        let damaged = images < 50 && corrupt >= 10 && corrupt >= images
+        bad = damaged ? bad + 1 : 0
+        if bad >= 2 && baud == 1500000 {
+            baud = 1000000
+            resetEvidence()
+            return true
+        }
+        if baud == 1500000 {
+            if images >= 50 && corrupt * 5 < images { stable += 1 } else { stable = 0 }
+            if stable >= 12 { attempts = 0 }
+            return false
+        }
+        stable = images >= 20 && corrupt < images ? stable + 1 : max(0,stable - 1)
+        // A failed high-speed probe resets the board. Don't repeatedly
+        // interrupt a healthy fallback stream until the next manual connection.
+        if baud == 460800 && stable >= 4 {
+            baud = 1000000
+            resetEvidence()
+            return true
+        }
+        if baud == 1000000 && attempts == 0 && stable >= 4 {
+            attempts = 1
+            baud = 1500000
+            resetEvidence()
+            return true
+        }
+        return false
     }
 }
